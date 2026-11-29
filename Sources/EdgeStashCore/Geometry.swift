@@ -249,6 +249,14 @@ public func slideFrame(from: CGRect, to: CGRect, progress: Double) -> CGRect {
                   height: from.height + (to.height - from.height) * eased)
 }
 
+public func compactWindowFrame(_ window: CGRect, inside indicator: CGRect) -> CGRect? {
+    guard !window.isEmpty, !indicator.isEmpty else { return nil }
+    let scale = min(1, indicator.width / window.width, indicator.height / window.height)
+    let width = window.width * scale
+    let height = window.height * scale
+    return CGRect(x: indicator.midX - width / 2, y: indicator.midY - height / 2, width: width, height: height)
+}
+
 public func stashHoverRegion(window: CGRect, trigger: CGRect?) -> CGRect {
     trigger.map { window.union($0) } ?? window
 }

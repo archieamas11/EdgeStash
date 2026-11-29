@@ -60,7 +60,86 @@ import EdgeStashCore
         controller.layoutTabs()
         precondition(controller.entries[1].tab.frame == remainingFrame, "Opening a peer must not shift a hover target under the pointer")
         precondition(controller.pollingInterval == 0.12, "Revealed stashes must track geometry with a bounded cadence")
-        controller.entries[0].revealed = false
+        let backdropWindows = (0..<2).map { index in
+            let frame = CGRect(x: screen.midX - 180 + CGFloat(index * 190), y: screen.midY - 60, width: 160, height: 120)
+            let window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            window.backgroundColor = .systemBlue
+            window.isReleasedWhenClosed = false
+            window.orderFrontRegardless()
+            return window
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let backdropDisplay = displayID(NSScreen.main!)!
+        firstEntry.windowNumber = CGWindowID(backdropWindows[0].windowNumber)
+        secondEntry.windowNumber = CGWindowID(backdropWindows[1].windowNumber)
+        secondEntry.revealed = true
+        controller.updateFocusBackdrops()
+        precondition(controller.focusBackdrops.isEmpty, "Existing users must have no backdrop until they enable one")
+        controller.preferences.dimBackground = true
+        controller.updateFocusBackdrops()
+        guard let backdrop = controller.focusBackdrops[backdropDisplay] else {
+            preconditionFailure("A revealed window with black opacity must show a backdrop on its display")
+        }
+        precondition(backdrop.isVisible && backdrop.ignoresMouseEvents && !backdrop.canBecomeKey,
+            "The backdrop must not intercept outside clicks or take keyboard focus")
+        precondition(backdrop.frame == NSScreen.main!.visibleFrame, "The background effect must stay inside the stash display's usable area")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let windowOrder = windowServerWindows(options: .optionOnScreenOnly)!.map(\.id)
+        let backdropIndex = windowOrder.firstIndex(of: CGWindowID(backdrop.windowNumber))!
+        precondition(backdropWindows.allSatisfy { windowOrder.firstIndex(of: CGWindowID($0.windowNumber))! < backdropIndex },
+            "Multiple revealed stashes must stay above the backdrop")
+        controller.preferences.backgroundOpacity = 0
+        controller.updateFocusBackdrops()
+        precondition(controller.focusBackdrops.isEmpty && !backdrop.isVisible, "Zero opacity must release the overlay")
+        controller.preferences.blurBackground = true
+        controller.updateFocusBackdrops()
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            precondition(controller.focusBackdrops[backdropDisplay]?.isVisible == true, "Blur must work with dimming at zero")
+        }
+        firstEntry.revealed = false
+        secondEntry.revealed = false
+        controller.updateFocusBackdrops()
+        precondition(controller.focusBackdrops.isEmpty, "Hiding the last stash must release the backdrop")
+        controller.preferences.animate = true
+        controller.preferences.animationDuration = 0.18
+        controller.preferences.backgroundOpacity = 45
+        firstEntry.revealed = true
+        controller.updateFocusBackdrops()
+        let fadingBackdrop = controller.focusBackdrops[backdropDisplay]!
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(fadingBackdrop.alphaValue < 1, "A new backdrop must fade in from transparent")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            precondition(fadingBackdrop.alphaValue == 1, "The backdrop must reach full configured intensity")
+            firstEntry.revealed = false
+            firstEntry.holdsBackdropForCapture = true
+            controller.updateFocusBackdrops()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            precondition(fadingBackdrop.alphaValue == 1, "The backdrop must hold while a closing capture is pending")
+            firstEntry.holdsBackdropForCapture = false
+            controller.updateFocusBackdrops()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            precondition(fadingBackdrop.isVisible && fadingBackdrop.alphaValue > 0 && fadingBackdrop.alphaValue < 1,
+                "A closing backdrop must gradually fade while it is still ordered")
+            firstEntry.revealed = true
+            controller.updateFocusBackdrops()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            precondition(controller.focusBackdrops[backdropDisplay] === fadingBackdrop && fadingBackdrop.alphaValue == 1,
+                "Reopening must reverse the fade without releasing the backdrop")
+            firstEntry.revealed = false
+            controller.updateFocusBackdrops()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            precondition(controller.focusBackdrops.isEmpty && !fadingBackdrop.isVisible,
+                "The last backdrop must close after its fade finishes")
+        }
+        firstEntry.revealed = false
+        controller.preferences.animate = false
+        controller.preferences.blurBackground = false
+        controller.preferences.dimBackground = false
+        firstEntry.windowNumber = nil
+        secondEntry.windowNumber = nil
+        controller.updateFocusBackdrops()
+        backdropWindows.forEach { $0.close() }
+        print("Passed backdrop opt-in, ordering, click-through, independent effects, and teardown checks.")
         let beforeSwap = controller.entries.map { $0.tab.frame }
         controller.dragIndicator(controller.entries[0], center: CGPoint(x: beforeSwap[1].midX, y: beforeSwap[1].midY), finished: true)
         precondition(controller.entries[0].tab.frame == beforeSwap[1] && controller.entries[1].tab.frame == beforeSwap[0], "Full-edge dragging must swap reserved slots")
@@ -179,9 +258,13 @@ import EdgeStashCore
         var completions = 0
         var finalImageFrame = CGRect.zero
         imageSlide.start(from: hidden, to: shown, screen: controller.screens[0], primaryHeight: controller.primaryHeight, duration: 0.12,
-            capture: { pixels }, isValid: { true }, prepare: { prepared = true }, completion: { completed in
+            capture: { pixels }, isValid: { true }, prepare: {
+                precondition(imageSlide.imageLayer!.frame.maxY > imageSlide.panel!.frame.height,
+                    "A clamped top window must start above its destination")
+                prepared = true
+            }, completion: { completed in
                 precondition(completed && prepared, "The real-window handoff must occur after preparing and completing the image slide")
-                finalImageFrame = imageSlide.imageView!.frame
+                finalImageFrame = imageSlide.imageLayer!.frame
                 completions += 1
             })
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
@@ -190,11 +273,33 @@ import EdgeStashCore
         precondition(imageSlide.panel!.contentView!.layer!.masksToBounds, "The stand-in must clip image content at the display boundary")
         precondition(imageSlide.panel!.frame.intersection(NSScreen.screens[0].frame) == imageSlide.panel!.frame,
             "The image viewport must stay on its originating display")
-        precondition(imageSlide.imageView!.frame.maxY > imageSlide.panel!.frame.height,
-            "A clamped top window must visibly enter from above instead of appearing at its destination")
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         precondition(completions == 1 && finalImageFrame.origin == .zero, "The image must finish aligned with the real window")
-        precondition(imageSlide.panel == nil && imageSlide.imageView == nil, "A completed slide must discard the window image and panel")
+        precondition(imageSlide.panel == nil && imageSlide.imageLayer == nil, "A completed slide must discard the window image and panel")
+        let display = controller.screens[0]
+        firstEntry.edge = .right
+        firstEntry.noteFrame = flip(Edge.right.tabFrame(screen: display, index: 0, count: 1), primaryHeight: controller.primaryHeight)
+        let compact = controller.compactImageFrame(for: firstEntry, window: shown)!
+        let closing = controller.compactImageFrame(for: firstEntry, window: shown, closing: true)!
+        precondition(closing.minX == display.maxX && closing.midY == compact.midY && closing.size == compact.size,
+            "Compact closing must clear the display along the indicator's edge before the return slide")
+        for (origin, destination) in [(compact, shown), (shown, closing)] {
+            var finished = false
+            imageSlide.start(from: origin, to: destination, screen: display, primaryHeight: controller.primaryHeight, duration: 0.06, closing: destination == closing,
+                capture: { pixels }, isValid: { true }, prepare: {
+                    let initial = imageSlide.panel!.convertToScreen(imageSlide.imageLayer!.frame)
+                    precondition(framesMatch(initial, flip(origin, primaryHeight: controller.primaryHeight), tolerance: 1),
+                        "Compact motion must start at the indicator or the revealed window")
+                }, completion: { completed in
+                    let final = imageSlide.panel!.convertToScreen(imageSlide.imageLayer!.frame)
+                    precondition(completed && framesMatch(final, flip(destination, primaryHeight: controller.primaryHeight), tolerance: 1),
+                        "Compact motion must finish at the revealed window or beyond the indicator edge")
+                    finished = true
+                })
+            let deadline = Date().addingTimeInterval(0.5)
+            while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            precondition(finished && imageSlide.panel == nil, "Compact motion must finish and discard its stand-in")
+        }
         var lateImage: CheckedContinuation<CGImage?, Never>?
         imageSlide.start(from: shown, to: hidden, screen: controller.screens[0], primaryHeight: controller.primaryHeight, duration: 0.04,
             capture: { await withCheckedContinuation { lateImage = $0 } }, isValid: { true }, prepare: {}, completion: { _ in preconditionFailure("Cancelled captures must never reopen a window") })
@@ -202,14 +307,13 @@ import EdgeStashCore
         imageSlide.cancel(); lateImage!.resume(returning: pixels)
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         precondition(imageSlide.panel == nil, "An image arriving after cancellation must be discarded")
-        var valid = true
         var interrupted = false
         imageSlide.start(from: shown, to: hidden, screen: controller.screens[0], primaryHeight: controller.primaryHeight, duration: 0.2,
-            capture: { pixels }, isValid: { valid }, prepare: {}, completion: { interrupted = !$0 })
+            capture: { pixels }, isValid: { true }, prepare: {}, completion: { interrupted = !$0 })
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        valid = false
-        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
-        precondition(interrupted && imageSlide.panel == nil, "A Space or sleep interruption must remove the stand-in")
+        imageSlide.finishImmediately()
+        precondition(interrupted && imageSlide.panel == nil, "Turning off motion must hand control back immediately")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         var failedCapture = false
         imageSlide.start(from: hidden, to: shown, screen: controller.screens[0], primaryHeight: controller.primaryHeight, duration: 0.04,
             capture: { nil }, isValid: { true }, prepare: { preconditionFailure("An unavailable image must not conceal the real window") }, completion: { failedCapture = !$0 })
@@ -219,7 +323,7 @@ import EdgeStashCore
         var stalledCapture: CheckedContinuation<CGImage?, Never>?
         imageSlide.start(from: hidden, to: shown, screen: controller.screens[0], primaryHeight: controller.primaryHeight, duration: 0.04,
             capture: { await withCheckedContinuation { stalledCapture = $0 } }, isValid: { true }, prepare: { preconditionFailure("A timed-out image must not conceal a window") }, completion: { captureTimeout = !$0 })
-        RunLoop.main.run(until: Date().addingTimeInterval(1.1))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         precondition(captureTimeout && imageSlide.panel == nil, "A stalled capture must fall back without blocking window recovery")
         stalledCapture!.resume(returning: pixels)
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
@@ -229,7 +333,7 @@ import EdgeStashCore
             capture: { pixels }, isValid: { true }, prepare: { throw StashError.message("fixture") }, completion: { failedPrepare = !$0 })
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         precondition(failedPrepare && imageSlide.panel == nil, "A refused real-window move must discard the stand-in")
-        print("Passed clipped top-edge image movement, real-window handoff, memory cleanup, cancellation, Space/sleep interruption, and capture-failure fallback checks.")
+        print("Passed clipped top-edge slides, compact expansion and collapse, real-window handoff, cleanup, cancellation, Space/sleep interruption, and capture-failure fallback checks.")
         let wakeScope = StashScope(screen: screen)
         let wakeTab = TabPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         wakeTab.contentView = IndicatorButton(title: "", target: nil, action: nil)

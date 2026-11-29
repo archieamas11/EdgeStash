@@ -16,6 +16,7 @@ func checkPreferences() {
     let legacy = try! JSONDecoder().decode(Preferences.self, from: Data("{\"indicatorLength\":150}".utf8))
     precondition(legacy.showAppIcon && !legacy.useAppBrandColor)
     precondition(legacy.appIconSize == 32 && !legacy.glassIndicators)
+    precondition(!legacy.blurBackground && !legacy.dimBackground)
     let encoded = try! JSONEncoder().encode(defaults)
     precondition(!String(decoding: encoded, as: UTF8.self).contains("indicatorLength"))
     var branded = defaults
@@ -25,6 +26,8 @@ func checkPreferences() {
     branded.indicatorAnchors = ["sample|1|left": 0.75]
     branded.fullEdgeIndicators = false; branded.indicatorDragModifier = "option"
     branded.appIconOffset = -24; branded.appIconSize = 48; branded.glassIndicators = true
+    branded.blurBackground = true; branded.backgroundBlur = 78
+    branded.dimBackground = true; branded.backgroundOpacity = 24
     precondition(try! JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(branded)) == branded)
     precondition(try! JSONDecoder().decode(Preferences.self, from: encoded) == defaults)
     var invalid = defaults
@@ -35,7 +38,9 @@ func checkPreferences() {
     invalid.shortcuts[ShortcutAction.stashRight.rawValue] = defaults.shortcuts[ShortcutAction.stashLeft.rawValue]
     invalid.indicatorHeight = .nan; invalid.indicatorCornerRadius = 100; invalid.indicatorGap = -1
     invalid.indicatorAnchors = ["valid": 1.4, "invalid": .infinity]
+    invalid.backgroundBlur = 142; invalid.backgroundOpacity = -5
     invalid.normalize()
+    precondition(invalid.backgroundBlur == 100 && invalid.backgroundOpacity == 0)
     precondition(invalid.indicatorHeight == 48 && invalid.indicatorCornerRadius == 24 && invalid.indicatorGap == 0)
     precondition(invalid.indicatorAnchors == ["valid": 1])
     precondition(invalid.indicatorWidth == 24)

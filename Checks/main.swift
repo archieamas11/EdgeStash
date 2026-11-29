@@ -77,6 +77,13 @@ for edge in Edge.allCases {
 check(slideFrame(from: centered, to: target, progress: 0) == centered, "A slide must start at its actual frame")
 check(slideFrame(from: centered, to: target, progress: 1) == target, "A slide must finish exactly at its destination")
 check(slideFrame(from: centered, to: target, progress: 0.5).minX < centered.minX / 2, "Ease-out motion must progress toward the edge")
+for edge in Edge.allCases {
+    let indicator = edge.tabFrame(screen: screen, index: 0, count: 1, length: 48, width: 24)
+    let compact = compactWindowFrame(window, inside: indicator)!
+    check(indicator.contains(compact), "The window image must fit inside the compact indicator")
+    check(compact.midX == indicator.midX && compact.midY == indicator.midY, "The window image must meet the indicator at its center")
+    check(abs(compact.width / compact.height - window.width / window.height) < 0.001, "The window image must keep its proportions")
+}
 let hoverRegion = stashHoverRegion(window: CGRect(x: 30, y: 100, width: 400, height: 300), trigger: CGRect(x: 0, y: 150, width: 40, height: 200))
 check(hoverRegion.contains(CGPoint(x: 2, y: 200)), "Hiding the indicator must still let the pointer enter a zero-delay reveal")
 check(!hoverRegion.contains(CGPoint(x: 500, y: 500)), "Leaving both window and trigger must still dismiss the reveal")

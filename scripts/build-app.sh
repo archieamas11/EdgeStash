@@ -9,8 +9,22 @@ xcrun vtool -show-build "$BIN_DIR/EdgeStash" | awk -v expected="$(xcrun --show-s
   $1 == "sdk" { found = 1; if ($2 != expected) exit 1 }
   END { if (!found) exit 1 }
 ' || { printf '%s\n' 'Build failed: linked SDK does not match the selected macOS SDK.' >&2; exit 1; }
+ICON_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/edgestash-icon.XXXXXX")"
+trap 'rm -rf "$ICON_BUILD_DIR"' EXIT HUP INT TERM
+mkdir "$ICON_BUILD_DIR/AppIcon.iconset"
+# Use the Composer export with the standard inset for a standalone macOS icon.
+sips -z 824 824 Design/AppIcon.png --out "$ICON_BUILD_DIR/inset.png" >/dev/null
+sips -p 1024 1024 "$ICON_BUILD_DIR/inset.png" --out "$ICON_BUILD_DIR/padded.png" >/dev/null
+for size in 16 32 128 256 512; do
+  retina=$((size * 2))
+  sips -z "$size" "$size" "$ICON_BUILD_DIR/padded.png" --out "$ICON_BUILD_DIR/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z "$retina" "$retina" "$ICON_BUILD_DIR/padded.png" --out "$ICON_BUILD_DIR/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICON_BUILD_DIR/AppIcon.iconset" -o "$ICON_BUILD_DIR/AppIcon.icns"
+
 APP_DIR="${EDGESTASH_OUTPUT_APP:-$PWD/dist/EdgeStash.app}"
-mkdir -p "$APP_DIR/Contents/MacOS"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+cp "$ICON_BUILD_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$BIN_DIR/EdgeStash" "$APP_DIR/Contents/MacOS/EdgeStash.next"
 chmod 755 "$APP_DIR/Contents/MacOS/EdgeStash.next"
 mv -f "$APP_DIR/Contents/MacOS/EdgeStash.next" "$APP_DIR/Contents/MacOS/EdgeStash"
@@ -22,8 +36,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.edgestash.app</string>
 <key>CFBundleName</key><string>EdgeStash</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.20</string>
-<key>CFBundleVersion</key><string>21</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleShortVersionString</key><string>1.21</string>
+<key>CFBundleVersion</key><string>22</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>

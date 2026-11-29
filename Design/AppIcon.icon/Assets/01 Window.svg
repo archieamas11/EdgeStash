@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="window" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#F5FFFF"/>
+      <stop offset="1" stop-color="#A6D5EE"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#window)" fill-rule="evenodd" d="M441 307H649Q690 307 690 348V676Q690 717 649 717H441Q400 717 400 676V348Q400 307 441 307ZM446 390V659Q446 671 458 671H632Q644 671 644 659V390Z"/>
+  <circle cx="471" cy="349" r="9" fill="#1D5265"/>
+  <circle cx="506" cy="349" r="9" fill="#1D5265"/>
+</svg>

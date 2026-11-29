@@ -4,6 +4,7 @@ import EdgeStashCore
 
 extension AppDelegate {
     func stopActivity() {
+        clearFocusBackdrops()
         timer?.invalidate(); timer = nil; pollingInterval = nil
         pointerWork?.cancel(); pointerWork = nil
         raiseWork?.cancel(); raiseWork = nil

@@ -38,6 +38,10 @@ public struct Preferences: Codable, Equatable {
     public var dismissMode: DismissMode = .pointerLeaves
     public var animate = true
     public var animationDuration = 0.22
+    public var blurBackground = false
+    public var backgroundBlur = 65.0
+    public var dimBackground = false
+    public var backgroundOpacity = 45.0
     public var showDelay = 0.15
     public var hideDelay = 0.35
     public var indicatorWidth = 24.0
@@ -68,6 +72,7 @@ public struct Preferences: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case showMenuBarIcon
         case enabled, stackByApp, openOnHover, dismissMode, animate, animationDuration, showDelay, hideDelay
+        case blurBackground, backgroundBlur, dimBackground, backgroundOpacity
         case indicatorHeight, indicatorCornerRadius, indicatorGap, indicatorAnchors
         case fullEdgeIndicators, indicatorDragModifier
         case indicatorWidth, useAppBrandColor, showAppIcon, appIconSize, appIconOffset, glassIndicators, indicatorColor, appColors, shortcuts
@@ -83,6 +88,10 @@ public struct Preferences: Codable, Equatable {
         if let raw = try values.decodeIfPresent(String.self, forKey: .dismissMode), let mode = DismissMode(rawValue: raw) { dismissMode = mode }
         animate = try values.decodeIfPresent(Bool.self, forKey: .animate) ?? animate
         animationDuration = try values.decodeIfPresent(Double.self, forKey: .animationDuration) ?? animationDuration
+        blurBackground = try values.decodeIfPresent(Bool.self, forKey: .blurBackground) ?? blurBackground
+        backgroundBlur = try values.decodeIfPresent(Double.self, forKey: .backgroundBlur) ?? backgroundBlur
+        dimBackground = try values.decodeIfPresent(Bool.self, forKey: .dimBackground) ?? dimBackground
+        backgroundOpacity = try values.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? backgroundOpacity
         showDelay = try values.decodeIfPresent(Double.self, forKey: .showDelay) ?? showDelay
         hideDelay = try values.decodeIfPresent(Double.self, forKey: .hideDelay) ?? hideDelay
         indicatorWidth = try values.decodeIfPresent(Double.self, forKey: .indicatorWidth) ?? indicatorWidth
@@ -105,6 +114,8 @@ public struct Preferences: Codable, Equatable {
 
     public mutating func normalize() {
         animationDuration = bounded(animationDuration, 0.1...0.6, fallback: 0.22)
+        backgroundBlur = bounded(backgroundBlur, 0...100, fallback: 65)
+        backgroundOpacity = bounded(backgroundOpacity, 0...100, fallback: 45)
         showDelay = bounded(showDelay, 0...1, fallback: 0.15)
         hideDelay = bounded(hideDelay, 0...2, fallback: 0.35)
         indicatorWidth = bounded(indicatorWidth, 0...48, fallback: 24)

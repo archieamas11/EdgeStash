@@ -343,7 +343,7 @@ private struct SettingsRootView: View {
             HStack(spacing: 10) {
                 Slider(value: model.binding(path), in: range).frame(width: 135)
                     .accessibilityLabel(title).accessibilityValue(formatted(model.preferences[keyPath: path], unit: unit))
-                TextField(title, value: model.binding(path), format: .number.precision(.fractionLength(unit == "pt" ? 0 : 2)))
+                TextField(title, value: model.binding(path), format: .number.precision(.fractionLength(unit == "s" ? 2 : 0)))
                     .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 64).accessibilityLabel("\(title) value")
                 Text(unit).foregroundStyle(.secondary).frame(width: 16)
             }.disabled(!enabled)
@@ -351,7 +351,11 @@ private struct SettingsRootView: View {
     }
 
     private func formatted(_ value: Double, unit: String) -> String {
-        unit == "pt" ? "\(Int(value.rounded())) pt" : String(format: "%.2f s", value)
+        switch unit {
+        case "%": return "\(Int(value.rounded()))%"
+        case "pt": return "\(Int(value.rounded())) pt"
+        default: return String(format: "%.2f s", value)
+        }
     }
 
     private var stashPage: some View {
@@ -386,16 +390,22 @@ private struct SettingsRootView: View {
                 toggle("Slide windows and indicators", \.animate, "Animate window movement and returning indicators. Windows align with their indicator inside usable screen bounds. Resizing remembers the new size; moving a revealed window unstashes it. Motion respects macOS Reduce Motion.")
                 measurement("Slide duration", \.animationDuration, range: 0.1...0.6, unit: "s", detail: "The duration of each opening or hiding slide. macOS Reduce Motion takes priority over this setting.", enabled: model.preferences.animate)
             }
+            Section("Focus backdrop") {
+                toggle("Blur background", \.blurBackground, "Soften the desktop behind revealed stash windows on their display. macOS Reduce Transparency takes priority.")
+                measurement("Blur strength", \.backgroundBlur, range: 0...100, unit: "%", detail: "Blend more or less of the macOS blur into the background.", enabled: model.preferences.blurBackground)
+                toggle("Dim background", \.dimBackground, "Place a black overlay behind revealed stash windows. You can use it with background blur.")
+                measurement("Black opacity", \.backgroundOpacity, range: 0...100, unit: "%", detail: "Set how much the black overlay darkens the background.", enabled: model.preferences.dimBackground)
+            }
             Section {
                 SettingRow(title: "Control app windows", detail: "Accessibility access allows EdgeStash to move, resize, focus, and restore individual windows in other apps. You can review or revoke access in System Settings.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.accessibilityAllowed, required: true); Button("Accessibility…", action: model.onEnableAccessibility) }
                 }
-                SettingRow(title: "Top-edge animation", detail: "macOS can prevent a real window from sliding above the menu bar. With Screen Recording access on macOS 14 or later, EdgeStash animates a temporary image of that one window and then hands control back. No files are saved, no audio is captured, and nothing is uploaded. Without access, top windows open directly.") {
+                SettingRow(title: "Window animations", detail: "With Screen Recording access on macOS 14 or later, a window expands from its compact indicator and shrinks back into it. This access also enables full top-edge slides. EdgeStash uses one temporary window image per transition.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.screenRecordingAllowed, required: false); Button("Screen Recording…", action: model.onEnableScreenRecording).disabled(!model.supportsImageSlides) }
                 }
                 SettingRow(title: "Restore stashed windows", detail: "Bring every stashed window back to its pre-stash position with its latest size. If a window refuses restoration, its recovery entry is kept.") { Button("Restore All", action: model.onRestoreAll) }
             } header: { Text("Access & recovery") } footer: {
-                Text(model.supportsImageSlides ? "Screen Recording is optional. Temporary window images stay on this Mac and are discarded after each transition." : "Top-edge image animation requires macOS 14 or later. Stashing still works without it.")
+                Text(model.supportsImageSlides ? "Screen Recording is optional. Temporary window images stay on this Mac and are discarded after each transition." : "Window image animations require macOS 14 or later.")
             }
         }
         .formStyle(.grouped)

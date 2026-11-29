@@ -93,15 +93,17 @@ func displayID(_ screen: NSScreen) -> CGDirectDisplayID? {
     (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
 }
 
-func windowServerWindows(for pid: pid_t) -> [(id: CGWindowID, frame: CGRect)]? {
-    guard let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else { return nil }
+func windowServerWindows(for pid: pid_t? = nil, options: CGWindowListOption = .optionAll)
+    -> [(id: CGWindowID, frame: CGRect, pid: pid_t)]? {
+    guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
     return windows.compactMap { info in
-        guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+        guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid == nil || owner == pid,
               (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
               let number = info[kCGWindowNumber as String] as? NSNumber,
               let bounds = info[kCGWindowBounds as String] as? NSDictionary,
               let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
-        return (number.uint32Value, frame)
+        return (number.uint32Value, frame, owner)
     }
 }
 
@@ -146,6 +148,8 @@ final class StashedWindow {
     var animation: Timer?
     var imageSlide: WindowImageSlide?
     var isTransitioning: Bool { animation != nil || imageSlide != nil }
+    var isShowingWindowImage: Bool { MainActor.assumeIsolated { imageSlide?.panel != nil } }
+    var holdsBackdropForCapture = false
     var revealed = false
     var leftSince: Date?
     var previousFocus: WindowFocus?
@@ -178,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var menuTarget: AXUIElement?
     var preferences = Preferences()
     var settingsController: SettingsWindowController?
+    var focusBackdrops: [CGDirectDisplayID: FocusBackdrop] = [:]
     var blockedPinButtons = Set<Int64>()
     var escapeTap: CFMachPort?
     var escapeSource: CFRunLoopSource?
@@ -252,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configureEscape()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(accessibilityDisplayChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
@@ -271,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if preferences.dismissMode == .escape, escapeTap == nil, AXIsProcessTrusted() { configureEscape() }
         configureFocusObserver()
         schedulePinRaise()
+        updateFocusBackdrops()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -448,9 +455,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return note.union(IndicatorButton.topHoverFrame(in: note, thickness: preferences.indicatorWidth))
     }
 
+    var motionEnabled: Bool {
+        preferences.animate && !isSleeping && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    @objc func accessibilityDisplayChanged() {
+        if motionEnabled {
+            updateFocusBackdrops()
+        } else {
+            finishImageAnimations()
+            layoutTabs()
+        }
+    }
+
+    func finishImageAnimations() {
+        MainActor.assumeIsolated {
+            entries.forEach { $0.imageSlide?.finishImmediately() }
+        }
+    }
+
     func slide(_ entry: StashedWindow, to destination: CGRect, animated: Bool = true, completion: @escaping (Error?) -> Void) {
         entry.animation?.invalidate(); entry.animation = nil
-        guard animated, preferences.animate, !isSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        guard animated, motionEnabled,
               let origin = try? frame(of: entry.element), !framesMatch(origin, destination) else {
             do { try move(entry.element, to: destination, resize: true); completion(nil) }
             catch { completion(error) }
@@ -458,11 +484,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let start = ProcessInfo.processInfo.systemUptime
         let duration = preferences.animationDuration
-        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak entry] timer in
-            guard let entry else { timer.invalidate(); return }
-            let progress = min(1, (ProcessInfo.processInfo.systemUptime - start) / duration)
+        var lastPosition = origin.origin
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self, weak entry] timer in
+            guard let self, let entry else { timer.invalidate(); return }
+            let progress = self.motionEnabled ? min(1, (ProcessInfo.processInfo.systemUptime - start) / duration) : 1
+            var next = entry.edge.windowSlideFrame(from: origin, to: destination, progress: progress)
+            if progress < 1 {
+                next.origin = CGPoint(x: next.minX.rounded(), y: next.minY.rounded())
+                guard next.origin != lastPosition else { return }
+                lastPosition = next.origin
+            }
             do {
-                try move(entry.element, to: entry.edge.windowSlideFrame(from: origin, to: destination, progress: progress), resize: progress >= 1)
+                try move(entry.element, to: next, resize: progress >= 1)
                 if progress >= 1 {
                     timer.invalidate(); entry.animation = nil; completion(nil)
                 }
@@ -512,6 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func hide(_ entry: StashedWindow, animated: Bool = true, returnFocus: Bool = true, preserveStash: Bool = false) throws {
         let wasTransitioning = entry.isTransitioning
+        let wasVisible = entry.revealed && (entry.imageSlide == nil || entry.isShowingWindowImage)
         entry.animation?.invalidate(); entry.animation = nil
         MainActor.assumeIsolated { entry.imageSlide?.cancel(); entry.imageSlide = nil }
         let shouldReturnFocus = returnFocus && entry.revealed && entry.previousFocus != nil && stashHasFocus(entry)
@@ -532,18 +566,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let current = try frame(of: entry.element)
             if shouldUseImageSlide(entry, animated: animated), !windowIsHidden(current, on: screens) {
+                entry.holdsBackdropForCapture = wasVisible
                 hideWithImageSlide(entry, from: current, returnFocus: shouldReturnFocus)
                 layoutTabs()
                 return
             }
             conceal(entry, from: current, animated: animated, returnFocus: shouldReturnFocus)
         } catch {
+            entry.holdsBackdropForCapture = false
             layoutTabs()
             throw error
         }
     }
 
     func conceal(_ entry: StashedWindow, from current: CGRect, animated: Bool, returnFocus: Bool = false) {
+        entry.holdsBackdropForCapture = false
         let destination = entry.edge.hiddenFrame(current, screen: entry.screen)
         slide(entry, to: destination, animated: animated) { [weak self, weak entry] _ in
             guard let self, let entry else { return }
@@ -591,6 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func finishHiding(_ entry: StashedWindow, returnFocus: Bool) {
+        entry.holdsBackdropForCapture = false
         let previous = entry.previousFocus
         entry.previousFocus = nil
         for other in entries where other.previousFocus?.window.map({ CFEqual($0, entry.element) }) == true {
@@ -653,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             throw error
         }
         // A window may accept an onscreen move even when AX refuses the offscreen starting point.
-        let canAnimate = (try? move(entry.element, to: origin)) != nil
+        let canAnimate = animated && motionEnabled && (try? move(entry.element, to: origin)) != nil
         entry.revealed = true; entry.leftSince = nil
         entry.revealTriggerFrame = indicatorTriggerFrame(for: entry)
         entry.pendingMoveSince = nil; entry.monitorGeometryAfter = .distantFuture
@@ -676,6 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.schedulePinRaise()
             }
             self.layoutTabs()
+            if entry.revealed { self.retryFocusBackdrop(for: entry) }
         }
         layoutTabs()
     }
@@ -907,10 +946,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 group.forEach { $0.indicatorEntrancePending = false }
                 if !entry.tab.isVisible {
                     let origin = flip(entry.edge.hiddenFrame(panel, screen: entry.screen, sliver: 0), primaryHeight: primaryHeight)
-                    entry.tab.present(at: cocoaFrame, from: animate ? origin : nil, duration: preferences.animationDuration)
+                    let duration = preferences.fullEdgeIndicators ? preferences.animationDuration
+                        : min(preferences.animationDuration, 0.18)
+                    entry.tab.present(at: cocoaFrame, from: animate ? origin : nil, duration: duration)
                 }
             }
         }
+        updateFocusBackdrops()
         updateActivity()
     }
 
@@ -946,6 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func spaceChanged() {
+        clearFocusBackdrops()
         let point = NSEvent.mouseLocation
         hoverIntent.cancel(blocking: CGRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16))
         dragCandidate = nil; draggedEntry = nil; dragEndedAt = nil
@@ -1009,7 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     perform { try forget(entry) }
                 } else {
                     entry.invalidWindowChecks = 0
-                    if status == .success && !entry.revealed {
+                    if status == .success && !entry.revealed && !entry.isTransitioning {
                         do { try ensureConcealed(entry) }
                         catch { /* Keep the indicator and retry when the window responds. */ }
                     }
@@ -1024,6 +1067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if uptime >= nextMaintenance {
             nextMaintenance = uptime + 2
             reconcileStashes()
+            updateFocusBackdrops()
         }
         let active = activeEntries
         if refreshWorkAreas() { layoutTabs() }
@@ -1033,8 +1077,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = Date()
         let mouseDown = NSEvent.pressedMouseButtons != 0 || NSEvent.modifierFlags.contains(indicatorDragFlags)
         let transitioning = active.contains { $0.isTransitioning || $0.tab.isSliding }
-        let indicators = active.filter { $0.tab.isVisible }.compactMap { indicatorTriggerFrame(for: $0) }
-            + active.filter { $0.revealed }.compactMap { $0.revealTriggerFrame }
         if uptime >= nextGeometryCheck {
             nextGeometryCheck = uptime + 0.12
             for entry in active where entry.revealed && !entry.isTransitioning {
@@ -1044,15 +1086,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        let ranks = Dictionary(uniqueKeysWithValues: NSApp.orderedWindows.enumerated().map { ($0.element.windowNumber, $0.offset) })
-        let targets = active.filter { !$0.revealed && $0.tab.isVisible }
-            .sorted { (ranks[$0.tab.windowNumber] ?? Int.max) < (ranks[$1.tab.windowNumber] ?? Int.max) }
-            .flatMap { entry -> [(id: ObjectIdentifier, frame: CGRect)] in
-                guard let button = entry.tab.contentView as? IndicatorButton else { return [] }
-                return button.activationRects.map { local in
-                    (id: ObjectIdentifier(entry), frame: entry.tab.convertToScreen(button.convert(local, to: nil)))
+        var targets: [(id: ObjectIdentifier, frame: CGRect)] = []
+        if preferences.openOnHover, !transitioning, !mouseDown {
+            let ranks = Dictionary(uniqueKeysWithValues: NSApp.orderedWindows.enumerated().map { ($0.element.windowNumber, $0.offset) })
+            targets = active.filter { !$0.revealed && $0.tab.isVisible }
+                .sorted { (ranks[$0.tab.windowNumber] ?? Int.max) < (ranks[$1.tab.windowNumber] ?? Int.max) }
+                .flatMap { entry -> [(id: ObjectIdentifier, frame: CGRect)] in
+                    guard let button = entry.tab.contentView as? IndicatorButton else { return [] }
+                    return button.activationRects.map { local in
+                        (id: ObjectIdentifier(entry), frame: entry.tab.convertToScreen(button.convert(local, to: nil)))
+                    }
                 }
-            }
+        }
         if !preferences.openOnHover { hoverIntent.cancel() }
         if preferences.openOnHover, let identifier = hoverIntent.target(pointer: point, targets: targets, now: uptime, delay: preferences.showDelay,
             transitioning: transitioning, mouseDown: mouseDown), let leader = active.first(where: { ObjectIdentifier($0) == identifier }) {
@@ -1061,7 +1106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if hoverIntent.isWaiting { requestPointerTick() }
-        guard preferences.dismissMode == .pointerLeaves, !mouseDown, !transitioning else { return }
+        guard preferences.dismissMode == .pointerLeaves, !mouseDown, !transitioning,
+              active.contains(where: { $0.revealed }) else { return }
+        let indicators = active.filter { $0.tab.isVisible }.compactMap { indicatorTriggerFrame(for: $0) }
+            + active.filter { $0.revealed }.compactMap { $0.revealTriggerFrame }
         for entry in active where entries.contains(where: { $0 === entry }) && entry.revealed && entry.pendingMoveSince == nil {
             let window = flip(entry.geometry.displayedFrame, primaryHeight: primaryHeight).insetBy(dx: -12, dy: -12)
             if stashKeepsOpen(pointer: point, window: window, trigger: entry.revealTriggerFrame, indicators: indicators) { entry.leftSince = nil }
@@ -1108,6 +1156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 configureEscape(); configureFocusObserver(); schedulePinRaise()
             }
             if old.enabled && !value.enabled { restoreAll() }
+            if old.animate && !value.animate { finishImageAnimations() }
             layoutTabs()
         } catch { report("Settings could not be saved: \(error.localizedDescription)") }
     }
