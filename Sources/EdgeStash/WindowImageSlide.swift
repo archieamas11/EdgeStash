@@ -64,8 +64,12 @@ import EdgeStashCore
             let motion = CAAnimationGroup()
             motion.duration = max(0.01, duration)
             position.duration = motion.duration
-            bounds.duration = motion.duration
-            motion.animations = [position, bounds]
+            if startFrame.size == endFrame.size {
+                motion.animations = [position]
+            } else {
+                bounds.duration = motion.duration
+                motion.animations = [position, bounds]
+            }
             motion.timingFunction = closing
                 ? CAMediaTimingFunction(controlPoints: 0.42, 0, 0.55, 1)
                 : CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
@@ -129,8 +133,7 @@ func matchingCaptureWindow<Window>(_ windows: [Window], windowNumber: CGWindowID
 }
 
 @available(macOS 14.0, *)
-func captureWindowImage(pid: pid_t, windowNumber: CGWindowID?, title: String, frame: CGRect) async -> CGImage? {
-    guard CGPreflightScreenCaptureAccess() else { return nil }
+func captureWindowImage(pid: pid_t, windowNumber: CGWindowID?, title: String, frame: CGRect, displayScale: CGFloat) async -> CGImage? {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         guard !Task.isCancelled else { return nil }
@@ -140,7 +143,7 @@ func captureWindowImage(pid: pid_t, windowNumber: CGWindowID?, title: String, fr
             windowID: \.windowID, frame: \.frame, windowTitle: \.title) else { return nil }
         let configuration = SCStreamConfiguration()
         let pixelBudget: CGFloat = 4_000_000
-        let scale = min(2, 3072 / max(frame.width, frame.height), sqrt(pixelBudget / (frame.width * frame.height)))
+        let scale = min(displayScale, 2, 3072 / max(frame.width, frame.height), sqrt(pixelBudget / (frame.width * frame.height)))
         configuration.width = max(1, Int((frame.width * scale).rounded()))
         configuration.height = max(1, Int((frame.height * scale).rounded()))
         configuration.showsCursor = false; configuration.capturesAudio = false
@@ -152,8 +155,9 @@ func captureWindowImage(pid: pid_t, windowNumber: CGWindowID?, title: String, fr
 extension AppDelegate {
     func shouldUseImageSlide(_ entry: StashedWindow, animated: Bool) -> Bool {
         if #available(macOS 14.0, *) {
-            return (entry.edge == .top || (!preferences.fullEdgeIndicators && entry.noteFrame != nil))
-                && animated && motionEnabled && CGPreflightScreenCaptureAccess()
+            return animated && motionEnabled
+                && (entry.edge == .top || (preferences.windowAnimation == .expand && entry.noteFrame != nil))
+                && CGPreflightScreenCaptureAccess()
         }
         return false
     }
@@ -167,9 +171,20 @@ extension AppDelegate {
     }
 
     func compactImageFrame(for entry: StashedWindow, window: CGRect, closing: Bool = false) -> CGRect? {
-        guard !preferences.fullEdgeIndicators, let note = entry.noteFrame,
-              let compact = compactWindowFrame(window, inside: flip(note, primaryHeight: primaryHeight).intersection(entry.screen))
-        else { return nil }
+        guard preferences.windowAnimation == .expand, let note = entry.noteFrame else { return nil }
+        var anchor = flip(note, primaryHeight: primaryHeight).intersection(entry.screen)
+        guard !anchor.isEmpty else { return nil }
+        if preferences.fullEdgeIndicators {
+            let length = preferences.showAppIcon ? max(48, preferences.appIconSize + 12) : 48
+            if entry.edge == .left || entry.edge == .right {
+                let height = min(anchor.height, length)
+                anchor = CGRect(x: anchor.minX, y: anchor.midY - height / 2, width: anchor.width, height: height)
+            } else {
+                let width = min(anchor.width, length)
+                anchor = CGRect(x: anchor.midX - width / 2, y: anchor.minY, width: width, height: anchor.height)
+            }
+        }
+        guard let compact = compactWindowFrame(window, inside: anchor) else { return nil }
         // On close the image clears the edge before the indicator slides in from it.
         return closing ? entry.edge.hiddenFrame(compact, screen: entry.screen, sliver: 0) : compact
     }
@@ -182,13 +197,14 @@ extension AppDelegate {
             let title = attribute(entry.element, kAXTitleAttribute) as? String ?? entry.recovery.title
             let pid = entry.recovery.pid
             let windowNumber = entry.windowNumber
+            let displayScale = stashDisplay(for: entry)?.backingScaleFactor ?? 2
             let compactFrame = compactImageFrame(for: entry, window: destination)
             let origin = compactFrame ?? entry.edge.hiddenFrame(destination, screen: entry.screen, sliver: 0)
             slide.start(from: origin, to: destination,
                 screen: entry.screen, primaryHeight: primaryHeight, duration: preferences.animationDuration,
                 capture: {
                     guard #available(macOS 14.0, *), let expected else { return nil }
-                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: expected)
+                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: expected, displayScale: displayScale)
                 }, isValid: { [weak self, weak entry] in
                     guard let self, let entry else { return false }
                     return self.motionEnabled && entry.scope.isActive
@@ -199,8 +215,11 @@ extension AppDelegate {
                 }, completion: { [weak self, weak entry, weak slide] completed in
                     guard let self, let entry, let slide, entry.imageSlide === slide else { return }
                     entry.imageSlide = nil; entry.revealed = false
-                    if entry.scope.isActive && !self.isSleeping {
-                        self.perform { try self.reveal(entry, animated: !completed, allowImageSlide: false) }
+                    if entry.scope.isActive && !self.isSleeping && self.wakeRecoveryWork == nil {
+                        do {
+                            try self.reveal(entry, animated: !completed, allowImageSlide: false)
+                            return
+                        } catch { self.report(error.localizedDescription) }
                     } else {
                         self.finishHiding(entry, returnFocus: false)
                     }
@@ -216,6 +235,7 @@ extension AppDelegate {
             let title = attribute(entry.element, kAXTitleAttribute) as? String ?? entry.recovery.title
             let pid = entry.recovery.pid
             let windowNumber = entry.windowNumber
+            let displayScale = stashDisplay(for: entry)?.backingScaleFactor ?? 2
             var concealed = false
             let compactFrame = compactImageFrame(for: entry, window: origin, closing: true)
             let destination = compactFrame ?? entry.edge.hiddenFrame(origin, screen: entry.screen, sliver: 0)
@@ -224,7 +244,7 @@ extension AppDelegate {
                 closing: compactFrame != nil,
                 capture: {
                     guard #available(macOS 14.0, *) else { return nil }
-                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: origin)
+                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: origin, displayScale: displayScale)
                 }, isValid: { [weak self, weak entry] in
                     guard let self, let entry else { return false }
                     return self.motionEnabled && entry.scope.isActive
@@ -245,8 +265,8 @@ extension AppDelegate {
                             animated: entry.scope.isActive, returnFocus: returnFocus)
                     } else {
                         self.finishHiding(entry, returnFocus: returnFocus)
+                        self.layoutTabs()
                     }
-                    self.layoutTabs()
                 })
         }
     }

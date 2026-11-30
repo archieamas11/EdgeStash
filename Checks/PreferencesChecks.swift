@@ -5,6 +5,7 @@ func checkPreferences() {
     let defaults = Preferences()
     precondition(defaults.indicatorWidth >= 16 && defaults.indicatorWidth > 9)
     precondition(defaults.fullEdgeIndicators && defaults.indicatorDragModifier == "shift")
+    precondition(defaults.windowAnimation == .expand)
     precondition(defaults.stackByApp && defaults.animate && defaults.openOnHover)
     precondition(defaults.showAppIcon && defaults.showMenuBarIcon && !defaults.useAppBrandColor)
     precondition(defaults.shortcuts.count == ShortcutAction.allCases.count)
@@ -16,6 +17,9 @@ func checkPreferences() {
     let legacy = try! JSONDecoder().decode(Preferences.self, from: Data("{\"indicatorLength\":150}".utf8))
     precondition(legacy.showAppIcon && !legacy.useAppBrandColor)
     precondition(legacy.appIconSize == 32 && !legacy.glassIndicators)
+    precondition(legacy.windowAnimation == .expand)
+    let unknownAnimation = try! JSONDecoder().decode(Preferences.self, from: Data(#"{"windowAnimation":"future"}"#.utf8))
+    precondition(unknownAnimation.windowAnimation == .expand)
     precondition(!legacy.blurBackground && !legacy.dimBackground)
     let encoded = try! JSONEncoder().encode(defaults)
     precondition(!String(decoding: encoded, as: UTF8.self).contains("indicatorLength"))
@@ -24,6 +28,7 @@ func checkPreferences() {
     branded.openOnHover = false; branded.showMenuBarIcon = false; branded.dismissMode = .outsideClick
     branded.indicatorHeight = 80; branded.indicatorCornerRadius = 0; branded.indicatorGap = 12
     branded.indicatorAnchors = ["sample|1|left": 0.75]
+    branded.windowAnimation = .slide
     branded.fullEdgeIndicators = false; branded.indicatorDragModifier = "option"
     branded.appIconOffset = -24; branded.appIconSize = 48; branded.glassIndicators = true
     branded.blurBackground = true; branded.backgroundBlur = 78

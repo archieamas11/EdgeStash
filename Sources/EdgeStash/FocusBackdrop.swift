@@ -11,6 +11,7 @@ final class FocusBackdrop: NSPanel {
     private var anchor: CGWindowID?
     private var targetAlpha: CGFloat = 0
     private var fadeGeneration = 0
+    var isFadingOut: Bool { targetAlpha == 0 }
 
     init(frame: CGRect) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -52,12 +53,15 @@ final class FocusBackdrop: NSPanel {
         blur.isHidden = blurStrength == 0
         if dim.alphaValue != dimOpacity { dim.alphaValue = dimOpacity }
         dim.isHidden = dimOpacity == 0
-        if needsOrdering || anchor != window || !isVisible {
-            if let window { order(.below, relativeTo: Int(window)) }
-            else { order(.above, relativeTo: 0) }
-            anchor = window
-        }
+        place(behind: window, needsOrdering: needsOrdering)
         fade(to: 1, duration: fadeDuration)
+    }
+
+    func place(behind window: CGWindowID?, needsOrdering: Bool) {
+        guard needsOrdering || anchor != window || !isVisible else { return }
+        if let window { order(.below, relativeTo: Int(window)) }
+        else { orderFrontRegardless() }
+        anchor = window
     }
 
     func fade(to opacity: CGFloat, duration: Double, completion: (() -> Void)? = nil) {
@@ -86,60 +90,82 @@ extension AppDelegate {
             return
         }
 
-        let revealed = activeEntries.filter {
+        let active = activeEntries
+        let revealed = active.filter {
             $0.holdsBackdropForCapture || ($0.revealed && ($0.imageSlide == nil || $0.isShowingWindowImage))
         }
-        let ordered = revealed.isEmpty ? [] : (windowServerWindows(options: .optionOnScreenOnly) ?? [])
+        guard !revealed.isEmpty || !focusBackdrops.isEmpty else { return }
+        let ordered = windowServerWindows(options: .optionOnScreenOnly) ?? []
         let fadeDuration = motionEnabled ? preferences.animationDuration : 0
-        var activeDisplays = Set<CGDirectDisplayID>()
         var connectedDisplays = Set<CGDirectDisplayID>()
         for screen in NSScreen.screens {
             guard let id = displayID(screen) else { continue }
             connectedDisplays.insert(id)
             let displayFrame = flip(screen.frame, primaryHeight: primaryHeight)
-            let displayEntries = revealed.filter { $0.screen == displayFrame }
-            let windowIDs = Set<CGWindowID>(displayEntries.filter { !$0.isShowingWindowImage }.compactMap { entry in
-                if let window = entry.windowNumber,
-                   ordered.contains(where: { $0.id == window && $0.pid == entry.recovery.pid }) { return window }
-                let matches = ordered.filter {
-                    $0.pid == entry.recovery.pid && framesMatch($0.frame, entry.geometry.displayedFrame, tolerance: 3)
-                }
-                guard matches.count == 1 else { return nil }
-                entry.windowNumber = matches[0].id
-                return matches[0].id
-            })
-            // Real stashes stay above the backdrop. Opening stand-ins are already at the pop-up level.
-            let targetIndex = ordered.lastIndex { windowIDs.contains($0.id) }
-            guard targetIndex != nil || displayEntries.contains(where: { $0.isShowingWindowImage }) else { continue }
-            activeDisplays.insert(id)
-            let backdrop = focusBackdrops[id] ?? FocusBackdrop(frame: screen.visibleFrame)
-            focusBackdrops[id] = backdrop
-            let target = targetIndex.map { ordered[$0].id }
-            let belowTarget = targetIndex.flatMap { ordered.dropFirst($0 + 1).first?.id }
-            backdrop.present(in: screen.visibleFrame, behind: target, blurStrength: blurStrength, dimOpacity: dimOpacity,
-                needsOrdering: target != nil && belowTarget.map(Int.init) != backdrop.windowNumber, fadeDuration: fadeDuration)
-        }
+            let displayWindows = ordered.filter { !$0.frame.intersection(displayFrame).isEmpty }
 
-        for (id, backdrop) in focusBackdrops where !activeDisplays.contains(id) {
-            if fadeDuration == 0 || !connectedDisplays.contains(id) {
-                focusBackdrops.removeValue(forKey: id)?.close()
-            } else {
-                backdrop.fade(to: 0, duration: fadeDuration) { [weak self, weak backdrop] in
-                    guard let self, let backdrop, self.focusBackdrops[id] === backdrop else { return }
-                    self.focusBackdrops.removeValue(forKey: id)?.close()
+            func realWindowIDs(for entries: [StashedWindow]) -> Set<CGWindowID> {
+                Set(entries.compactMap { entry in
+                    if let window = entry.windowNumber,
+                       displayWindows.contains(where: { $0.id == window && $0.pid == entry.recovery.pid }) { return window }
+                    let currentFrame = entry.animation == nil ? entry.geometry.displayedFrame : (try? frame(of: entry.element))
+                    guard let currentFrame else { return nil }
+                    let matches = displayWindows.filter { $0.pid == entry.recovery.pid && framesMatch($0.frame, currentFrame, tolerance: 3) }
+                    guard matches.count == 1 else { return nil }
+                    entry.windowNumber = matches[0].id
+                    return matches[0].id
+                })
+            }
+
+            func layerPlacement(under ids: Set<CGWindowID>, backdrop: FocusBackdrop) -> (CGWindowID?, Bool) {
+                if let index = displayWindows.lastIndex(where: { ids.contains($0.id) }) {
+                    let below = displayWindows.dropFirst(index + 1).first
+                    return (displayWindows[index].id, below.map { Int($0.id) } != backdrop.windowNumber)
+                }
+                return (nil, displayWindows.first.map { Int($0.id) } != backdrop.windowNumber)
+            }
+
+            let displayEntries = revealed.filter { $0.screen == displayFrame }
+            let realStashes = realWindowIDs(for: displayEntries.filter { !$0.isShowingWindowImage })
+            if !realStashes.isEmpty || displayEntries.contains(where: { $0.isShowingWindowImage }) {
+                let backdrop = focusBackdrops[id] ?? FocusBackdrop(frame: screen.visibleFrame)
+                focusBackdrops[id] = backdrop
+                let (anchor, needsOrdering) = layerPlacement(under: realStashes, backdrop: backdrop)
+                backdrop.present(in: screen.visibleFrame, behind: anchor, blurStrength: blurStrength, dimOpacity: dimOpacity,
+                    needsOrdering: needsOrdering, fadeDuration: fadeDuration)
+            } else if let backdrop = focusBackdrops[id] {
+                if displayEntries.contains(where: { $0.holdsBackdropForCapture }) { continue }
+                if fadeDuration == 0 {
+                    focusBackdrops.removeValue(forKey: id)?.close()
+                } else {
+                    // Keep a real closing window above the effect while it is still moving.
+                    // Snapshot windows already sit above the normal window level.
+                    let closing = active.filter { $0.screen == displayFrame && !$0.revealed && $0.animation != nil }
+                    let (anchor, needsOrdering) = layerPlacement(under: realWindowIDs(for: closing), backdrop: backdrop)
+                    backdrop.place(behind: anchor, needsOrdering: needsOrdering)
+                    backdrop.fade(to: 0, duration: fadeDuration) { [weak self, weak backdrop] in
+                        guard let self, let backdrop, self.focusBackdrops[id] === backdrop else { return }
+                        self.focusBackdrops.removeValue(forKey: id)?.close()
+                    }
                 }
             }
         }
+
+        for id in Set(focusBackdrops.keys).subtracting(connectedDisplays) {
+            focusBackdrops.removeValue(forKey: id)?.close()
+        }
     }
 
-    func retryFocusBackdrop(for entry: StashedWindow) {
+    @discardableResult
+    func retryFocusBackdrop(for entry: StashedWindow) -> Bool {
         guard preferences.blurBackground || preferences.dimBackground,
-              let display = entry.display, focusBackdrops[display] == nil else { return }
-        // A newly unminimized window may not be in the WindowServer list on the first pass.
+              let display = entry.display, focusBackdrops[display]?.isFadingOut != false else { return false }
+        // WindowServer can report a moving window one frame after its Accessibility move.
         DispatchQueue.main.async { [weak self, weak entry] in
-            guard let self, entry?.revealed == true, self.focusBackdrops[display] == nil else { return }
+            guard let self, entry?.revealed == true, self.focusBackdrops[display]?.isFadingOut != false else { return }
             self.updateFocusBackdrops()
         }
+        return true
     }
 
     func clearFocusBackdrops() {

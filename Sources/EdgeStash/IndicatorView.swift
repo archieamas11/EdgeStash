@@ -35,7 +35,9 @@ final class TabPanel: NSPanel {
         let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let progress = min(1, (ProcessInfo.processInfo.systemUptime - started) / duration)
-            self.setFrame(slideFrame(from: origin, to: target, progress: progress), display: true)
+            // The indicator only moves here. Its content was drawn before ordering the panel.
+            let next = slideFrame(from: origin, to: target, progress: progress)
+            self.setFrameOrigin(next.origin)
             if progress >= 1 { self.cancelEntrance() }
         }
         entranceTimer = timer; RunLoop.main.add(timer, forMode: .common)

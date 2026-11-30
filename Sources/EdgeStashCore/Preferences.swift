@@ -4,6 +4,10 @@ public enum DismissMode: String, Codable, CaseIterable {
     case pointerLeaves, outsideClick, escape
 }
 
+public enum WindowAnimation: String, Codable {
+    case expand, slide
+}
+
 public enum ShortcutAction: String, Codable, CaseIterable {
     case stashLeft, stashRight, stashTop, stashBottom, unstash, restoreAll, cycleStack
 
@@ -37,6 +41,7 @@ public struct Preferences: Codable, Equatable {
     public var openOnHover = true
     public var dismissMode: DismissMode = .pointerLeaves
     public var animate = true
+    public var windowAnimation = WindowAnimation.expand
     public var animationDuration = 0.22
     public var blurBackground = false
     public var backgroundBlur = 65.0
@@ -72,6 +77,7 @@ public struct Preferences: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case showMenuBarIcon
         case enabled, stackByApp, openOnHover, dismissMode, animate, animationDuration, showDelay, hideDelay
+        case windowAnimation
         case blurBackground, backgroundBlur, dimBackground, backgroundOpacity
         case indicatorHeight, indicatorCornerRadius, indicatorGap, indicatorAnchors
         case fullEdgeIndicators, indicatorDragModifier
@@ -87,6 +93,8 @@ public struct Preferences: Codable, Equatable {
         openOnHover = try values.decodeIfPresent(Bool.self, forKey: .openOnHover) ?? openOnHover
         if let raw = try values.decodeIfPresent(String.self, forKey: .dismissMode), let mode = DismissMode(rawValue: raw) { dismissMode = mode }
         animate = try values.decodeIfPresent(Bool.self, forKey: .animate) ?? animate
+        if let raw = try values.decodeIfPresent(String.self, forKey: .windowAnimation),
+           let style = WindowAnimation(rawValue: raw) { windowAnimation = style }
         animationDuration = try values.decodeIfPresent(Double.self, forKey: .animationDuration) ?? animationDuration
         blurBackground = try values.decodeIfPresent(Bool.self, forKey: .blurBackground) ?? blurBackground
         backgroundBlur = try values.decodeIfPresent(Double.self, forKey: .backgroundBlur) ?? backgroundBlur

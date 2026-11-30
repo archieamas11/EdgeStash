@@ -120,6 +120,16 @@ import EdgeStashCore
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             precondition(fadingBackdrop.isVisible && fadingBackdrop.alphaValue > 0 && fadingBackdrop.alphaValue < 1,
                 "A closing backdrop must gradually fade while it is still ordered")
+            backdropWindows[1].orderFrontRegardless()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            controller.updateFocusBackdrops()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            let order = windowServerWindows(options: .optionOnScreenOnly)!.map(\.id)
+            precondition(order.firstIndex(of: CGWindowID(fadingBackdrop.windowNumber))! <
+                order.firstIndex(of: CGWindowID(backdropWindows[1].windowNumber))!,
+                "After the last stash hides, a foreground window must not cover the fading backdrop")
+            controller.stopActivity()
+            precondition(fadingBackdrop.isVisible, "Stopping idle polling must not cut off the fade")
             firstEntry.revealed = true
             controller.updateFocusBackdrops()
             RunLoop.main.run(until: Date().addingTimeInterval(0.25))
@@ -283,9 +293,36 @@ import EdgeStashCore
         let closing = controller.compactImageFrame(for: firstEntry, window: shown, closing: true)!
         precondition(closing.minX == display.maxX && closing.midY == compact.midY && closing.size == compact.size,
             "Compact closing must clear the display along the indicator's edge before the return slide")
-        for (origin, destination) in [(compact, shown), (shown, closing)] {
+        controller.preferences.fullEdgeIndicators = true
+        let fullBar = Edge.right.packedTabFrames(screen: display, count: 1, length: 48, width: 24, gap: 0, fullEdge: true)[0]
+        firstEntry.noteFrame = flip(fullBar, primaryHeight: controller.primaryHeight)
+        guard let fullAnchor = controller.compactImageFrame(for: firstEntry, window: shown),
+              let fullExit = controller.compactImageFrame(for: firstEntry, window: shown, closing: true) else {
+            preconditionFailure("Full-edge indicators must support the default expand and shrink animation")
+        }
+        precondition(fullBar.contains(fullAnchor) && fullAnchor.midY == fullBar.midY && fullAnchor.height <= 48,
+            "A full-edge indicator must expand from a compact point centered in its reserved slot")
+        precondition(fullExit.minX == display.maxX && fullExit.midY == fullAnchor.midY && fullExit.size == fullAnchor.size,
+            "A full-edge window must shrink beyond the same indicator before it returns")
+        for edge in Edge.allCases {
+            firstEntry.edge = edge
+            let bar = edge.packedTabFrames(screen: display, count: 2, length: 48, width: 24, gap: 8, fullEdge: true)[1]
+            firstEntry.noteFrame = flip(bar, primaryHeight: controller.primaryHeight)
+            let anchor = controller.compactImageFrame(for: firstEntry, window: shown)!
+            let exit = controller.compactImageFrame(for: firstEntry, window: shown, closing: true)!
+            precondition(abs(anchor.midX - bar.midX) < 0.001 && abs(anchor.midY - bar.midY) < 0.001 &&
+                anchor.width <= 48 && anchor.height <= 48 && exit.intersection(display).isEmpty,
+                "Expand and shrink must follow the correct full-edge slot on every edge")
+            controller.preferences.windowAnimation = .slide
+            precondition(controller.compactImageFrame(for: firstEntry, window: shown) == nil &&
+                controller.compactImageFrame(for: firstEntry, window: shown, closing: true) == nil,
+                "Slide must use straight motion instead of an indicator anchor")
+            controller.preferences.windowAnimation = .expand
+        }
+        controller.preferences.fullEdgeIndicators = false
+        for (origin, destination) in [(compact, shown), (shown, closing), (fullAnchor, shown), (shown, fullExit)] {
             var finished = false
-            imageSlide.start(from: origin, to: destination, screen: display, primaryHeight: controller.primaryHeight, duration: 0.06, closing: destination == closing,
+            imageSlide.start(from: origin, to: destination, screen: display, primaryHeight: controller.primaryHeight, duration: 0.06, closing: origin == shown,
                 capture: { pixels }, isValid: { true }, prepare: {
                     let initial = imageSlide.panel!.convertToScreen(imageSlide.imageLayer!.frame)
                     precondition(framesMatch(initial, flip(origin, primaryHeight: controller.primaryHeight), tolerance: 1),

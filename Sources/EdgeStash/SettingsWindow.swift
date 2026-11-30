@@ -387,8 +387,14 @@ private struct SettingsRootView: View {
                 measurement("Hide delay", \.hideDelay, range: 0...2, unit: "s", detail: "How long to wait after the pointer leaves a revealed window. Applies to cursor-leaves mode.", enabled: model.preferences.dismissMode == .pointerLeaves)
             }
             Section("Motion") {
-                toggle("Slide windows and indicators", \.animate, "Animate window movement and returning indicators. Windows align with their indicator inside usable screen bounds. Resizing remembers the new size; moving a revealed window unstashes it. Motion respects macOS Reduce Motion.")
-                measurement("Slide duration", \.animationDuration, range: 0.1...0.6, unit: "s", detail: "The duration of each opening or hiding slide. macOS Reduce Motion takes priority over this setting.", enabled: model.preferences.animate)
+                toggle("Animate windows and indicators", \.animate, "Animate stash windows and returning indicators. Motion respects macOS Reduce Motion.")
+                SettingRow(title: "Window animation", detail: "Expand & shrink uses the indicator as an anchor on any edge. Requires Screen Recording on macOS 14 or later. EdgeStash falls back to regular window movement if capture is unavailable.") {
+                    Picker("Window animation", selection: model.binding(\.windowAnimation)) {
+                        Text("Expand & shrink").tag(WindowAnimation.expand)
+                        Text("Slide").tag(WindowAnimation.slide)
+                    }.labelsHidden().fixedSize().disabled(!model.preferences.animate)
+                }
+                measurement("Animation duration", \.animationDuration, range: 0.1...0.6, unit: "s", detail: "The duration of each window reveal or dismissal. macOS Reduce Motion takes priority over this setting.", enabled: model.preferences.animate)
             }
             Section("Focus backdrop") {
                 toggle("Blur background", \.blurBackground, "Soften the desktop behind revealed stash windows on their display. macOS Reduce Transparency takes priority.")
@@ -400,7 +406,7 @@ private struct SettingsRootView: View {
                 SettingRow(title: "Control app windows", detail: "Accessibility access allows EdgeStash to move, resize, focus, and restore individual windows in other apps. You can review or revoke access in System Settings.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.accessibilityAllowed, required: true); Button("Accessibility…", action: model.onEnableAccessibility) }
                 }
-                SettingRow(title: "Window animations", detail: "With Screen Recording access on macOS 14 or later, a window expands from its compact indicator and shrinks back into it. This access also enables full top-edge slides. EdgeStash uses one temporary window image per transition.") {
+                SettingRow(title: "Window animations", detail: "With Screen Recording access on macOS 14 or later, Expand & shrink works with either indicator layout. Screen Recording also enables full top-edge slides. EdgeStash uses one temporary window image per transition.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.screenRecordingAllowed, required: false); Button("Screen Recording…", action: model.onEnableScreenRecording).disabled(!model.supportsImageSlides) }
                 }
                 SettingRow(title: "Restore stashed windows", detail: "Bring every stashed window back to its pre-stash position with its latest size. If a window refuses restoration, its recovery entry is kept.") { Button("Restore All", action: model.onRestoreAll) }

@@ -4,7 +4,6 @@ import EdgeStashCore
 
 extension AppDelegate {
     func stopActivity() {
-        clearFocusBackdrops()
         timer?.invalidate(); timer = nil; pollingInterval = nil
         pointerWork?.cancel(); pointerWork = nil
         raiseWork?.cancel(); raiseWork = nil
@@ -152,6 +151,7 @@ extension AppDelegate {
     @objc func systemWillSleep() {
         guard !isSleeping else { return }
         isSleeping = true; stopActivity(); hoverIntent.cancel()
+        clearFocusBackdrops()
         displayRecoveryWork?.cancel(); displayRecoveryWork = nil
         dragCandidate = nil; draggedEntry = nil; dragEndedAt = nil
         for entry in entries {
@@ -198,5 +198,8 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.6 : 1.2), execute: work)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { stopActivity() }
+    func applicationWillTerminate(_ notification: Notification) {
+        clearFocusBackdrops()
+        stopActivity()
+    }
 }

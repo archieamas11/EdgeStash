@@ -169,6 +169,19 @@ final class StashedWindow {
     }
 }
 
+private struct IndicatorLane: Hashable {
+    let edge: Edge
+    let screen: CGRect
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(edge)
+        hasher.combine(screen.minX)
+        hasher.combine(screen.minY)
+        hasher.combine(screen.width)
+        hasher.combine(screen.height)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var entries: [StashedWindow] = []
@@ -391,7 +404,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try saveJournal()
             try hide(entry)
-            layoutTabs()
             refreshSettings()
         }
         catch {
@@ -401,9 +413,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func stashDisplay(for entry: StashedWindow) -> NSScreen? {
+        NSScreen.screens.first { flip($0.frame, primaryHeight: primaryHeight) == entry.screen }
+    }
+
     func visibleScreen(for entry: StashedWindow) -> CGRect {
-        NSScreen.screens.first(where: { flip($0.frame, primaryHeight: primaryHeight) == entry.screen })
-            .map { flip($0.visibleFrame, primaryHeight: primaryHeight) } ?? entry.screen
+        stashDisplay(for: entry).map { flip($0.visibleFrame, primaryHeight: primaryHeight) } ?? entry.screen
     }
 
     func indicatorScreen(for entry: StashedWindow) -> CGRect {
@@ -485,6 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let start = ProcessInfo.processInfo.systemUptime
         let duration = preferences.animationDuration
         var lastPosition = origin.origin
+        var backdropRetries = 3
         let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self, weak entry] timer in
             guard let self, let entry else { timer.invalidate(); return }
             let progress = self.motionEnabled ? min(1, (ProcessInfo.processInfo.systemUptime - start) / duration) : 1
@@ -496,6 +512,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             do {
                 try move(entry.element, to: next, resize: progress >= 1)
+                if progress < 1, entry.revealed, backdropRetries > 0 {
+                    backdropRetries = self.retryFocusBackdrop(for: entry) ? backdropRetries - 1 : 0
+                }
                 if progress >= 1 {
                     timer.invalidate(); entry.animation = nil; completion(nil)
                 }
@@ -594,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.layoutTabs()
         }
-        layoutTabs()
+        if entry.isTransitioning { layoutTabs() }
     }
 
     func ensureConcealed(_ entry: StashedWindow) throws {
@@ -716,7 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.layoutTabs()
             if entry.revealed { self.retryFocusBackdrop(for: entry) }
         }
-        layoutTabs()
+        if entry.isTransitioning { layoutTabs() }
     }
 
     func forget(_ entry: StashedWindow) throws {
@@ -891,17 +910,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let visible = groups.filter { !$0.contains(where: { $0.revealed || $0.isTransitioning }) }
         visibleIndicatorIDs = Set(visible.map { ObjectIdentifier($0[0]) })
         for entry in entries where !visibleIndicatorIDs.contains(ObjectIdentifier(entry)) { entry.tab.orderOut(nil) }
-        for group in groups {
-            let entry = group[0]
-            let peers = groups.filter { $0[0].edge == entry.edge && $0[0].screen == entry.screen }
-            let index = peers.firstIndex(where: { $0[0] === entry }) ?? 0
+        // Pack each edge once per display. Open stacks still reserve their space.
+        var panels: [ObjectIdentifier: CGRect] = [:]
+        let lanes = Dictionary(grouping: groups) { group in
+            IndicatorLane(edge: group[0].edge, screen: group[0].screen)
+        }
+        for peers in lanes.values {
+            let leader = peers[0][0]
             let anchors = peers.map { preferences.indicatorAnchors[anchorKey(for: $0[0])] }
-            let screen = indicatorScreen(for: entry)
-            let bars = entry.edge.packedTabFrames(screen: screen, count: peers.count,
+            let bars = leader.edge.packedTabFrames(screen: indicatorScreen(for: leader), count: peers.count,
                 length: preferences.indicatorHeight, width: preferences.indicatorWidth, gap: preferences.indicatorGap,
                 fullEdge: preferences.fullEdgeIndicators, anchors: anchors,
-                obstruction: indicatorObstruction(for: entry), preferredPosition: peers[0][0].geometry.restoreFrame.midX)
-            let panel = indicatorPanel(for: entry, bar: bars[index])
+                obstruction: indicatorObstruction(for: leader), preferredPosition: leader.geometry.restoreFrame.midX)
+            for (group, bar) in zip(peers, bars) {
+                let entry = group[0]
+                panels[ObjectIdentifier(entry)] = indicatorPanel(for: entry, bar: bar)
+            }
+        }
+        for group in groups {
+            let entry = group[0]
+            guard let panel = panels[ObjectIdentifier(entry)] else { continue }
             let cocoaFrame = flip(panel, primaryHeight: primaryHeight)
             group.forEach { $0.noteFrame = cocoaFrame }
             if (entry.tab.contentView as? IndicatorButton)?.isDragging != true {
@@ -946,8 +974,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 group.forEach { $0.indicatorEntrancePending = false }
                 if !entry.tab.isVisible {
                     let origin = flip(entry.edge.hiddenFrame(panel, screen: entry.screen, sliver: 0), primaryHeight: primaryHeight)
-                    let duration = preferences.fullEdgeIndicators ? preferences.animationDuration
-                        : min(preferences.animationDuration, 0.18)
+                    let duration = preferences.windowAnimation == .expand
+                        ? min(preferences.animationDuration, 0.18) : preferences.animationDuration
                     entry.tab.present(at: cocoaFrame, from: animate ? origin : nil, duration: duration)
                 }
             }
@@ -1156,7 +1184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 configureEscape(); configureFocusObserver(); schedulePinRaise()
             }
             if old.enabled && !value.enabled { restoreAll() }
-            if old.animate && !value.animate { finishImageAnimations() }
+            if (old.animate && !value.animate) || old.windowAnimation != value.windowAnimation { finishImageAnimations() }
             layoutTabs()
         } catch { report("Settings could not be saved: \(error.localizedDescription)") }
     }
