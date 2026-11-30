@@ -224,6 +224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var nextGeometryCheck = 0.0
     var nextMaintenance = 0.0
     var isSleeping = false
+    var missionControlTimer: Timer?
+    var isMissionControlActive = false
     var visibleIndicatorIDs: Set<ObjectIdentifier> = []
     let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("EdgeStash/recovery.json")
@@ -386,7 +388,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tab = TabPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         tab.isOpaque = false; tab.backgroundColor = .clear; tab.hasShadow = true
         tab.hidesOnDeactivate = false
-        tab.collectionBehavior = [.stationary, .ignoresCycle]
         let button = IndicatorButton(title: "", target: self, action: #selector(tabClicked(_:)))
         button.isBordered = false
         button.icon = app.icon
@@ -902,8 +903,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func layoutTabs() {
         if isSleeping { entries.forEach { $0.tab.orderOut(nil) }; stopActivity(); return }
+        if isMissionControlActive {
+            visibleIndicatorIDs.removeAll()
+            for entry in entries {
+                entry.indicatorEntrancePending = true
+                entry.tab.orderOut(nil)
+            }
+            updateActivity()
+            return
+        }
         let active = activeEntries
         lastLayoutMembers = Set(active.map { ObjectIdentifier($0) })
+        for entry in entries where !lastLayoutMembers.contains(ObjectIdentifier(entry)) {
+            entry.indicatorEntrancePending = true
+        }
         _ = refreshWorkAreas()
         // Open stacks keep their slots so remaining hover targets never shift during a reveal.
         let groups = indicatorGroups()
@@ -1021,6 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hoverIntent.cancel(blocking: CGRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16))
         dragCandidate = nil; draggedEntry = nil; dragEndedAt = nil
         guard !isSleeping, wakeRecoveryWork == nil else { return }
+        checkMissionControl()
         for entry in entries where entry.revealed || entry.isTransitioning {
             perform { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
         }
@@ -1090,7 +1104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func tick() {
-        guard !isSleeping, wakeRecoveryWork == nil, displayRecoveryWork == nil, !entries.isEmpty else { return }
+        guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil, displayRecoveryWork == nil, !entries.isEmpty else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         if uptime >= nextMaintenance {
             nextMaintenance = uptime + 2
@@ -1251,7 +1265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func handleEscape() -> Bool {
-        guard !isSleeping, preferences.dismissMode == .escape, settingsController?.window?.isKeyWindow != true,
+        guard !isSleeping, !isMissionControlActive, preferences.dismissMode == .escape, settingsController?.window?.isKeyWindow != true,
               NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
         let pinned = activeEntries.filter { $0.revealed }
         guard let entry = pinned.first(where: { $0 === lastRevealed }) ?? pinned.last else { return false }

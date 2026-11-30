@@ -47,6 +47,20 @@ import EdgeStashCore
         precondition((controller.entries[0].tab.contentView as? IndicatorButton)?.moveModifiers == .option, "Selected drag modifier must reach native indicators")
         let firstEntry = controller.entries[0]
         let secondEntry = controller.entries[1]
+        controller.preferences.animate = true
+        controller.setMissionControlActive(true)
+        controller.layoutTabs()
+        precondition(controller.entries.allSatisfy { !$0.tab.isVisible && $0.indicatorEntrancePending },
+            "Mission Control must keep indicators hidden across layout passes and preserve their return animations")
+        controller.setMissionControlActive(false)
+        precondition(controller.entries.allSatisfy { $0.tab.isVisible && !$0.indicatorEntrancePending },
+            "Leaving Mission Control must present each eligible indicator once")
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(controller.entries.allSatisfy { $0.tab.isSliding },
+                "Returning indicators must slide in when animations are enabled")
+        }
+        controller.preferences.animate = false
+        controller.layoutTabs()
         secondEntry.element = AXUIElementCreateSystemWide()
         firstEntry.previousFocus = WindowFocus(application: .current, window: nil)
         secondEntry.previousFocus = WindowFocus(application: .current, window: firstEntry.element)

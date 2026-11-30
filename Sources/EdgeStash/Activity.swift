@@ -5,6 +5,7 @@ import EdgeStashCore
 extension AppDelegate {
     func stopActivity() {
         timer?.invalidate(); timer = nil; pollingInterval = nil
+        missionControlTimer?.invalidate(); missionControlTimer = nil; isMissionControlActive = false
         pointerWork?.cancel(); pointerWork = nil
         raiseWork?.cancel(); raiseWork = nil
         wakeRecoveryWork?.cancel(); wakeRecoveryWork = nil
@@ -16,6 +17,12 @@ extension AppDelegate {
 
     func updateActivity() {
         guard !isSleeping, !entries.isEmpty else { stopActivity(); return }
+        if missionControlTimer == nil {
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMissionControl() }
+            timer.tolerance = 0.02
+            missionControlTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
         if globalMouseMonitor == nil {
             let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
             globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in self?.pointerChanged(event) }
@@ -36,7 +43,7 @@ extension AppDelegate {
     }
 
     func pointerChanged(_ event: NSEvent) {
-        guard !isSleeping, wakeRecoveryWork == nil else { return }
+        guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil else { return }
         let point = NSEvent.mouseLocation
         switch event.type {
         case .leftMouseDown:
@@ -82,7 +89,7 @@ extension AppDelegate {
     }
 
     func requestPointerTick(after delay: Double = 0.02) {
-        guard !isSleeping, !entries.isEmpty, pointerWork == nil else { return }
+        guard !isSleeping, !isMissionControlActive, !entries.isEmpty, pointerWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in self?.pointerWork = nil; self?.tick() }
         pointerWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -116,7 +123,7 @@ extension AppDelegate {
     }
 
     var pinnedFocusTarget: StashedWindow? {
-        guard !isSleeping, preferences.dismissMode == .escape else { return nil }
+        guard !isSleeping, !isMissionControlActive, preferences.dismissMode == .escape else { return nil }
         let candidates = activeEntries.filter { $0.revealed && !$0.isTransitioning }
         return candidates.first(where: { $0 === lastRevealed }) ?? candidates.last
     }
@@ -126,7 +133,7 @@ extension AppDelegate {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.raiseWork = nil
-            guard !self.isSleeping, self.preferences.dismissMode == .escape,
+            guard !self.isSleeping, !self.isMissionControlActive, self.preferences.dismissMode == .escape,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
             let pinned = self.activeEntries.filter { $0.revealed && !$0.isTransitioning }
             for entry in pinned.filter({ $0 !== self.lastRevealed }) + pinned.filter({ $0 === self.lastRevealed }) {
@@ -146,6 +153,34 @@ extension AppDelegate {
             }
         }
         raiseWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+    }
+
+    func checkMissionControl() {
+        guard !isSleeping, !entries.isEmpty,
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return }
+        let active: Bool
+        if #available(macOS 27, *) {
+            // WindowManager draws both a shield and a Spaces bar. The bar can outlast the shield during exit.
+            let layers = Set(windows.compactMap { window in
+                guard window[kCGWindowOwnerName as String] as? String == "WindowManager" else { return nil as Int? }
+                return window[kCGWindowLayer as String] as? Int
+            })
+            active = layers.contains(14) && (isMissionControlActive || layers.contains(19))
+        } else {
+            active = windows.contains { window in
+                window[kCGWindowOwnerName as String] as? String == "Dock" &&
+                    window[kCGWindowLayer as String] as? Int == 18 && window[kCGWindowName as String] == nil
+            }
+        }
+        setMissionControlActive(active)
+    }
+
+    func setMissionControlActive(_ active: Bool) {
+        guard isMissionControlActive != active else { return }
+        isMissionControlActive = active
+        let point = NSEvent.mouseLocation
+        hoverIntent.cancel(blocking: CGRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16))
+        layoutTabs()
     }
 
     @objc func systemWillSleep() {
