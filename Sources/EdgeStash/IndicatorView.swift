@@ -196,16 +196,34 @@ final class IndicatorButton: NSButton {
         return regions
     }
 
-    private var radius: CGFloat { min(cornerRadius, surface.bounds.width / 2, surface.bounds.height / 2) }
-    private var extendedSurface: CGRect {
-        let rect = surface.bounds
+    private func barRadius(in rect: CGRect) -> CGFloat { min(cornerRadius, rect.width / 2, rect.height / 2) }
+
+    private func extendedSurface(in rect: CGRect) -> CGRect {
+        let radius = barRadius(in: rect)
         // Clip the outer corners past the display edge; only the inward corners remain rounded.
         switch edge {
-        case .left: return CGRect(x: -radius, y: 0, width: rect.width + radius, height: rect.height)
-        case .right: return CGRect(x: 0, y: 0, width: rect.width + radius, height: rect.height)
-        case .top: return CGRect(x: 0, y: 0, width: rect.width, height: rect.height + radius)
-        case .bottom: return CGRect(x: 0, y: -radius, width: rect.width, height: rect.height + radius)
+        case .left: return CGRect(x: rect.minX - radius, y: rect.minY, width: rect.width + radius, height: rect.height)
+        case .right: return CGRect(x: rect.minX, y: rect.minY, width: rect.width + radius, height: rect.height)
+        case .top: return CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + radius)
+        case .bottom: return CGRect(x: rect.minX, y: rect.minY - radius, width: rect.width, height: rect.height + radius)
         }
+    }
+
+    private func barPath(in rect: CGRect) -> NSBezierPath {
+        let radius = barRadius(in: rect)
+        return NSBezierPath(roundedRect: extendedSurface(in: rect), xRadius: radius, yRadius: radius)
+    }
+
+    private func containsClick(at point: CGPoint) -> Bool {
+        guard bounds.contains(point) else { return false }
+        if showIcon, icon != nil, iconTileFrame.contains(point) { return true }
+        let bar = barFrame
+        return thickness > 0 && bar.contains(point) && barPath(in: bar).contains(point)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard containsClick(at: convert(point, from: superview)) else { return nil }
+        return super.hitTest(point)
     }
 
     override func layout() {
@@ -224,7 +242,8 @@ final class IndicatorButton: NSButton {
             surface.addSubview(material!)
         }
         material?.isHidden = !usesGlass || thickness <= 0
-        material?.frame = extendedSurface
+        material?.frame = extendedSurface(in: surface.bounds)
+        let radius = barRadius(in: surface.bounds)
         if #available(macOS 26.0, *), let glass = material as? NSGlassEffectView { glass.cornerRadius = radius }
         if let fallback = material as? NSVisualEffectView {
             fallback.wantsLayer = true; fallback.layer?.cornerRadius = radius; fallback.layer?.masksToBounds = true
@@ -237,7 +256,7 @@ final class IndicatorButton: NSButton {
     private func drawBar() {
         guard !usesGlass, thickness > 0 else { return }
         tint.setFill()
-        NSBezierPath(roundedRect: extendedSurface, xRadius: radius, yRadius: radius).fill()
+        barPath(in: surface.bounds).fill()
     }
 
     var iconTileFrame: CGRect {
@@ -283,7 +302,9 @@ final class IndicatorButton: NSButton {
             let point = window?.convertPoint(toScreen: event.locationInWindow) ?? origin
             onDragEnded?(CGPoint(x: originalCenter.x + point.x - origin.x, y: originalCenter.y + point.y - origin.y))
         }
-        else if !moveGesture && !didDrag { performClick(nil) }
+        else if !moveGesture && !didDrag && containsClick(at: convert(event.locationInWindow, from: nil)) {
+            performClick(nil)
+        }
         mouseOrigin = nil; isDragging = false; moveGesture = false
     }
 

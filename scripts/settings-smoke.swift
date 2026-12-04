@@ -221,6 +221,21 @@ for edge in EdgeStashCore.Edge.allCases {
     button.needsLayout = true; button.layoutSubtreeIfNeeded()
     let vertical = edge == .left || edge == .right
     let padding = vertical ? CGPoint(x: button.bounds.midX, y: 2) : CGPoint(x: 2, y: button.bounds.midY)
+    let barCenter = CGPoint(x: button.barFrame.midX, y: button.barFrame.midY)
+    let iconCenter = CGPoint(x: button.iconTileFrame.midX, y: button.iconTileFrame.midY)
+    let gap = CGPoint(x: (barCenter.x + iconCenter.x) / 2, y: (barCenter.y + iconCenter.y) / 2)
+    @MainActor func hitsIndicator(_ point: CGPoint) -> Bool {
+        button.hitTest(button.convert(point, to: button.superview)) === button
+    }
+    precondition(!hitsIndicator(padding) && !hitsIndicator(gap), "Clicks in the transparent panel must not reveal the stash on the \(edge) edge")
+    precondition(hitsIndicator(barCenter) && hitsIndicator(iconCenter), "The thin bar and offset icon must both remain clickable")
+    if edge == .top {
+        let approach = CGPoint(x: barCenter.x, y: button.bounds.maxY - 8)
+        precondition(!hitsIndicator(approach), "The top edge's hover approach must not accept clicks outside the bar")
+    }
+    button.thickness = 0
+    precondition(!hitsIndicator(barCenter) && hitsIndicator(iconCenter), "Zero thickness must leave only the floating icon clickable")
+    button.thickness = 1
     precondition(!button.activationRects.contains { $0.contains(padding) }, "Transparent icon-panel padding must not trigger a thin bar")
     precondition(button.activationRects.contains { $0.contains(CGPoint(x: button.iconTileFrame.midX, y: button.iconTileFrame.midY)) }, "The visible floating icon must still reveal the stash")
     button.showIcon = false
