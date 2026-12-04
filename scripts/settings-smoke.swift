@@ -41,6 +41,8 @@ model.onEnableScreenRecording()
 precondition(screenRecordingRequests == 1, "Only the explicit Screen Recording action should request capture access")
 model.binding(\.indicatorWidth).wrappedValue = 0
 precondition(preferenceWrites.last!.indicatorWidth == 0, "The native control binding must preserve zero-thickness support")
+model.binding(\.hapticOnReveal).wrappedValue = true
+precondition(preferenceWrites.last!.hapticOnReveal, "The reveal haptic toggle must save through the native settings model")
 @MainActor func key(_ code: UInt16, flags: NSEvent.ModifierFlags = []) -> NSEvent {
     NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
         context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!

@@ -31,7 +31,7 @@ private final class IndicatorPreview: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let text = "Your windows, within reach"
+        let text = "Sample window"
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor]
         let size = text.size(withAttributes: attributes)
         text.draw(at: NSPoint(x: max(70, (bounds.width - size.width) / 2), y: (bounds.height - size.height) / 2), withAttributes: attributes)
@@ -299,8 +299,8 @@ private struct AccessStatus: View {
 
 private struct SettingsRootView: View {
     @ObservedObject var model: SettingsModel
-    private var versionText: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map { "Version \($0)" } ?? "A place for every window."
+    private var versionText: String? {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map { "Version \($0)" }
     }
     var body: some View {
         NavigationSplitView {
@@ -313,8 +313,7 @@ private struct SettingsRootView: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("EdgeStash").font(.callout.weight(.medium))
-                    Text(versionText)
-                        .font(.caption).foregroundStyle(.secondary)
+                    if let versionText { Text(versionText).font(.caption).foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
         } detail: {
@@ -345,7 +344,7 @@ private struct SettingsRootView: View {
                     .accessibilityLabel(title).accessibilityValue(formatted(model.preferences[keyPath: path], unit: unit))
                 TextField(title, value: model.binding(path), format: .number.precision(.fractionLength(unit == "s" ? 2 : 0)))
                     .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 64).accessibilityLabel("\(title) value")
-                Text(unit).foregroundStyle(.secondary).frame(width: 16)
+                Text(unit).foregroundStyle(.secondary).frame(width: 20)
             }.disabled(!enabled)
         }
     }
@@ -354,6 +353,7 @@ private struct SettingsRootView: View {
         switch unit {
         case "%": return "\(Int(value.rounded()))%"
         case "pt": return "\(Int(value.rounded())) pt"
+        case "ms": return "\(Int(value.rounded())) ms"
         default: return String(format: "%.2f s", value)
         }
     }
@@ -361,8 +361,8 @@ private struct SettingsRootView: View {
     private var stashPage: some View {
         Form {
             Section("General") {
-                SettingRow(title: "Launch silently at login", detail: "Start EdgeStash in the background when you sign in to macOS, including after a restart.") {
-                    Toggle("Launch silently at login", isOn: Binding(get: { model.launchesAtLogin }, set: model.setLaunchAtLogin))
+                SettingRow(title: "Launch at login", detail: "Start EdgeStash in the background when you log in.") {
+                    Toggle("Launch at login", isOn: Binding(get: { model.launchesAtLogin }, set: model.setLaunchAtLogin))
                         .labelsHidden().toggleStyle(.switch)
                 }
                 if model.loginStatus == .requiresApproval || model.loginError != nil {
@@ -370,48 +370,64 @@ private struct SettingsRootView: View {
                         Button("Login Items…") { SMAppService.openSystemSettingsLoginItems() }
                     }
                 }
-                toggle("Show menu bar icon", \.showMenuBarIcon, "Open EdgeStash from Applications to reach Settings again when the icon is hidden.")
-                toggle("Enable Stash", \.enabled, "Hide windows at an edge of your current desktop and reveal them without rearranging your workspace. Turning this off restores every stashed window.")
-                toggle("Stack windows from the same app", \.stackByApp, "Groups windows by app, edge, display, and desktop. Click the indicator or use Cycle App Stack to move through its windows. Each app stack shows one window at a time.")
+                toggle("Show menu bar icon", \.showMenuBarIcon, "With the icon hidden, open EdgeStash from Applications to reach Settings.")
+                toggle("Enable stashing", \.enabled, "Turning this off restores all stashed windows.")
+                toggle("Stack windows by app", \.stackByApp, "Group windows by app and edge on each display and desktop. Click the indicator to cycle the stack.")
             }
             Section("Reveal & dismiss") {
-                toggle("Open on hover", \.openOnHover, "Reveal a window by hovering over its indicator. Turn this off for click-only opening. Clicking also cycles an app’s stack; Dragging with your selected modifier moves the indicator.")
-                SettingRow(title: "Hide revealed windows", detail: "Cursor mode hides a window after the pointer leaves its area and the stash indicators. Clicking outside hides it immediately. In outside-click mode, moving the pointer leaves it open. Clicking a stash indicator keeps other stacks open. Escape mode keeps it above ordinary app windows and blocks clicks from activating other apps until you press Escape. The pinned app, its dialogs, stash controls, and system navigation remain usable; Escape never closes the document or quits the app.") {
+                toggle("Open on hover", \.openOnHover, "Hover over an indicator to reveal a window. Click to reveal or cycle windows any time.")
+                measurement("Reveal delay", \.showDelay, range: 0...1, unit: "s", detail: "How long to hover before revealing a window.", enabled: model.preferences.openOnHover)
+                toggle("Reveal only when cursor stops", \.waitForStationaryHover,
+                       "Pause over an indicator to reveal. Clicking still opens the window immediately.",
+                       enabled: model.preferences.openOnHover)
+                if model.preferences.openOnHover && model.preferences.waitForStationaryHover {
+                    measurement("Reveal pause", \.stationaryRevealMilliseconds, range: Preferences.stationaryDelayRange, unit: "ms",
+                                detail: "How long the cursor must stay still over the indicator. This runs alongside the reveal delay.")
+                }
+                toggle("Haptic feedback on reveal", \.hapticOnReveal, "Feel a tap on supported trackpads when a window opens.")
+                SettingRow(title: "Hide revealed windows", detail: "Cursor mode hides windows when you move away. In outside-click mode, the first click dismisses the stash and restores your previous focus. Escape mode pins the window until you press Escape.") {
                     Picker("Hide revealed windows", selection: model.binding(\.dismissMode)) {
                         Text("When the cursor leaves").tag(DismissMode.pointerLeaves)
-                        Text("Only when I click outside").tag(DismissMode.outsideClick)
-                        Text("Only when I press Escape").tag(DismissMode.escape)
+                        Text("When clicking outside").tag(DismissMode.outsideClick)
+                        Text("When pressing Escape").tag(DismissMode.escape)
                     }.labelsHidden().fixedSize()
                 }
-                measurement("Reveal delay", \.showDelay, range: 0...1, unit: "s", detail: "How long to hover before a stash opens. Clicking opens it immediately.", enabled: model.preferences.openOnHover)
-                measurement("Hide delay", \.hideDelay, range: 0...2, unit: "s", detail: "How long to wait after the pointer leaves a revealed window. Applies to cursor-leaves mode.", enabled: model.preferences.dismissMode == .pointerLeaves)
+                measurement("Hide delay", \.hideDelay, range: 0...2, unit: "s", detail: "How long to wait after the cursor leaves the window and indicators.", enabled: model.preferences.dismissMode == .pointerLeaves)
+                if model.preferences.dismissMode == .pointerLeaves {
+                    toggle("Hide only when cursor stops", \.waitForStationaryCursor,
+                           "Pause the cursor outside the window to hide it. Outside clicks use the same wait.")
+                    if model.preferences.waitForStationaryCursor {
+                        measurement("Hide pause", \.stationaryHideMilliseconds, range: Preferences.stationaryDelayRange, unit: "ms",
+                                    detail: "How long the cursor must stay still outside the window and indicators. This runs alongside the hide delay.")
+                    }
+                }
             }
             Section("Motion") {
-                toggle("Animate windows and indicators", \.animate, "Animate stash windows and returning indicators. Motion respects macOS Reduce Motion.")
-                SettingRow(title: "Window animation", detail: "Expand & shrink uses the indicator as an anchor on any edge. Requires Screen Recording on macOS 14 or later. EdgeStash falls back to regular window movement if capture is unavailable.") {
+                toggle("Animate windows and indicators", \.animate, "Animate windows and slide indicators in and out. Respects macOS Reduce Motion.")
+                SettingRow(title: "Window animation", detail: "Expand & shrink uses Screen Recording on macOS 14 or later. Without capture, the window slides.") {
                     Picker("Window animation", selection: model.binding(\.windowAnimation)) {
                         Text("Expand & shrink").tag(WindowAnimation.expand)
                         Text("Slide").tag(WindowAnimation.slide)
                     }.labelsHidden().fixedSize().disabled(!model.preferences.animate)
                 }
-                measurement("Animation duration", \.animationDuration, range: 0.1...0.6, unit: "s", detail: "The duration of each window reveal or dismissal. macOS Reduce Motion takes priority over this setting.", enabled: model.preferences.animate)
+                measurement("Animation duration", \.animationDuration, range: 0.1...0.6, unit: "s", detail: "How long the window takes to reveal or hide.", enabled: model.preferences.animate)
             }
-            Section("Focus backdrop") {
-                toggle("Blur background", \.blurBackground, "Soften the desktop behind revealed stash windows on their display. macOS Reduce Transparency takes priority.")
-                measurement("Blur strength", \.backgroundBlur, range: 0...100, unit: "%", detail: "Blend more or less of the macOS blur into the background.", enabled: model.preferences.blurBackground)
-                toggle("Dim background", \.dimBackground, "Place a black overlay behind revealed stash windows. You can use it with background blur.")
-                measurement("Black opacity", \.backgroundOpacity, range: 0...100, unit: "%", detail: "Set how much the black overlay darkens the background.", enabled: model.preferences.dimBackground)
+            Section("Background effects") {
+                toggle("Blur background", \.blurBackground, "Blur the desktop behind revealed windows. Respects macOS Reduce Transparency.")
+                measurement("Blur strength", \.backgroundBlur, range: 0...100, unit: "%", detail: "Adjust the amount of background blur.", enabled: model.preferences.blurBackground)
+                toggle("Dim background", \.dimBackground, "Darken the desktop behind revealed windows. Works with blur.")
+                measurement("Dim strength", \.backgroundOpacity, range: 0...100, unit: "%", detail: "Adjust how much the background darkens.", enabled: model.preferences.dimBackground)
             }
             Section {
-                SettingRow(title: "Control app windows", detail: "Accessibility access allows EdgeStash to move, resize, focus, and restore individual windows in other apps. You can review or revoke access in System Settings.") {
+                SettingRow(title: "Accessibility", detail: "Allow EdgeStash to move, focus, and restore windows in other apps.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.accessibilityAllowed, required: true); Button("Accessibility…", action: model.onEnableAccessibility) }
                 }
-                SettingRow(title: "Window animations", detail: "With Screen Recording access on macOS 14 or later, Expand & shrink works with either indicator layout. Screen Recording also enables full top-edge slides. EdgeStash uses one temporary window image per transition.") {
+                SettingRow(title: "Screen Recording", detail: "Enable Expand & shrink and full top-edge slides on macOS 14 or later.") {
                     HStack(spacing: 10) { AccessStatus(allowed: model.screenRecordingAllowed, required: false); Button("Screen Recording…", action: model.onEnableScreenRecording).disabled(!model.supportsImageSlides) }
                 }
-                SettingRow(title: "Restore stashed windows", detail: "Bring every stashed window back to its pre-stash position with its latest size. If a window refuses restoration, its recovery entry is kept.") { Button("Restore All", action: model.onRestoreAll) }
+                SettingRow(title: "Restore stashed windows", detail: "Return all stashed windows to their original positions at their current sizes.") { Button("Restore All", action: model.onRestoreAll) }
             } header: { Text("Access & recovery") } footer: {
-                Text(model.supportsImageSlides ? "Screen Recording is optional. Temporary window images stay on this Mac and are discarded after each transition." : "Window image animations require macOS 14 or later.")
+                Text(model.supportsImageSlides ? "Window images stay on this Mac and are discarded after each animation." : "Window image animations require macOS 14 or later.")
             }
         }
         .formStyle(.grouped)
@@ -445,11 +461,11 @@ private struct SettingsRootView: View {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel("Shortcut error: \(error)")
                 } else if let recording = model.recording {
-                    Text("Recording \(recording.title). Escape cancels; Delete clears.").foregroundStyle(.secondary)
+                    Text("Recording \(recording.title). Press Escape to cancel or Delete to clear.").foregroundStyle(.secondary)
                 } else {
                     Text("Click a shortcut, then press a key combination with Control, Option, or Command.").foregroundStyle(.secondary)
                 }
-                SettingRow(title: "Default shortcuts", detail: "Restore the original key combinations for all stash commands. Shortcuts work globally. Clearing a shortcut turns that command’s keyboard trigger off. Escape is reserved for hiding stashes and canceling recording.") { Button("Restore Defaults") { model.stopRecording(); model.change { $0.shortcuts = Preferences.defaultShortcuts } } }
+                SettingRow(title: "Default shortcuts", detail: "Reset all key combinations. Clear a shortcut to turn it off.") { Button("Restore Defaults") { model.stopRecording(); model.change { $0.shortcuts = Preferences.defaultShortcuts } } }
             }
         }
         .formStyle(.grouped)
@@ -463,28 +479,28 @@ private struct SettingsRootView: View {
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
             Form {
                 Section("Size & shape") {
-                    measurement("Thickness", \.indicatorWidth, range: 0...48, unit: "pt", detail: "Set thickness to 0 for an icon-only indicator. With icons hidden too, an invisible one-point edge target still reveals the stash.")
-                    toggle("Use full edge", \.fullEdgeIndicators, "Fill the available edge and divide it equally between app indicators. Drag with the selected modifier to swap slots. Turn off to choose a custom height and magnetic positions. Top and bottom use the safe width beside the notch or Dock.")
-                    measurement("Height", \.indicatorHeight, range: 24...320, unit: "pt", detail: "The length of each indicator along its edge. Top and bottom indicators use this size horizontally. Notes shrink only when needed to fit the available edge space.", enabled: !model.preferences.fullEdgeIndicators)
-                    measurement("Corner radius", \.indicatorCornerRadius, range: 0...24, unit: "pt", detail: "Round the two inward corners. The outside of the indicator remains square against the display edge.")
-                    measurement("Gap", \.indicatorGap, range: 0...48, unit: "pt", detail: "Space between indicators in both full-edge and custom-height modes. Notes are packed to prevent overlap; crowded edges reduce height or gap to fit.")
-                    SettingRow(title: "Indicator positions", detail: "Hold the selected drag modifier to reposition an indicator. Full-edge mode swaps slots; custom height uses magnetic placement with gaps. Top notes avoid the notch, and bottom notes sit beside the Dock. Reset restores automatic placement.") { Button("Reset Positions") { model.change { $0.indicatorAnchors = [:] } } }
+                    measurement("Thickness", \.indicatorWidth, range: 0...48, unit: "pt", detail: "Set to 0 for icon-only indicators. With icons off, a narrow invisible target remains.")
+                    toggle("Use full edge", \.fullEdgeIndicators, "Share the available edge evenly between indicators. Turn off to set a custom length.")
+                    measurement("Length", \.indicatorHeight, range: 24...320, unit: "pt", detail: "Set the size along the screen edge. Indicators can shrink to fit.", enabled: !model.preferences.fullEdgeIndicators)
+                    measurement("Corner radius", \.indicatorCornerRadius, range: 0...24, unit: "pt", detail: "Round the corners that face the desktop.")
+                    measurement("Gap", \.indicatorGap, range: 0...48, unit: "pt", detail: "Set spacing between indicators. Gaps can shrink on crowded edges.")
+                    SettingRow(title: "Indicator positions", detail: "Remove manual placements and return to automatic spacing.") { Button("Reset Positions") { model.change { $0.indicatorAnchors = [:] } } }
                 }
                 Section("Moving indicators") {
-                    SettingRow(title: "Drag modifier", detail: "Hold this key and drag an indicator. Full-edge mode swaps positions on release; custom-height mode uses magnetic, non-overlapping placement. Holding the key pauses hover opening.") {
-                        Picker("Drag modifier", selection: model.binding(\.indicatorDragModifier)) {
+                    SettingRow(title: "Drag key", detail: "Hold this key to move indicators and pause hover reveals. Full-edge indicators swap slots.") {
+                        Picker("Drag key", selection: model.binding(\.indicatorDragModifier)) {
                             Text("Shift").tag("shift"); Text("Option").tag("option")
                             Text("Control").tag("control"); Text("Command").tag("command")
                         }.labelsHidden()
                     }
                 }
                 Section("App icons") {
-                    toggle("Show app icon", \.showAppIcon, "Show the app icon inside its indicator. Open windows hide their indicator until they return to the stash.")
-                    measurement("App icon size", \.appIconSize, range: 16...64, unit: "pt", detail: "The icon is independent of bar thickness and shrinks to fit the selected indicator height.", enabled: model.preferences.showAppIcon)
-                    measurement("App icon offset", \.appIconOffset, range: -64...64, unit: "pt", detail: "Move the icon independently of bar thickness. Negative values move toward the display edge; positive values move inward. Parts beyond the screen edge are clipped.", enabled: model.preferences.showAppIcon)
+                    toggle("Show app icon", \.showAppIcon, "Identify each indicator by its app icon.")
+                    measurement("App icon size", \.appIconSize, range: 16...64, unit: "pt", detail: "Icons shrink to fit shorter indicators.", enabled: model.preferences.showAppIcon)
+                    measurement("App icon offset", \.appIconOffset, range: -64...64, unit: "pt", detail: "Negative values move icons toward the screen edge. Positive values move them inward.", enabled: model.preferences.showAppIcon)
                 }
                 Section("Material") {
-                    toggle("Liquid Glass indicators", \.glassIndicators, "Use untinted native Liquid Glass on macOS 26 or later, with a frosted-glass fallback on macOS 13–15. Turn it off to use indicator colors. Your color choices are retained.")
+                    toggle("Liquid Glass indicators", \.glassIndicators, "Use Liquid Glass on macOS 26 or later and frosted glass on earlier versions.")
                 }
                 colorSection
             }
@@ -494,8 +510,8 @@ private struct SettingsRootView: View {
 
     private var colorSection: some View {
         Section {
-            toggle("Use app brand color", \.useAppBrandColor, "Estimate a brand color from the app icon’s dominant saturated color. Neutral icons use the default color. Per-app overrides take priority.", enabled: !model.preferences.glassIndicators)
-            SettingRow(title: "Default indicator color", detail: "Used when automatic brand color is off or the app has a neutral icon. Per-app overrides take priority.") { ColorPicker("Default indicator color", selection: colorBinding(nil), supportsOpacity: false).labelsHidden().disabled(model.preferences.glassIndicators) }
+            toggle("Match app icon color", \.useAppBrandColor, "Use a prominent color from the app icon. Custom colors take priority.", enabled: !model.preferences.glassIndicators)
+            SettingRow(title: "Default indicator color", detail: "Used when there’s no custom or matching app color.") { ColorPicker("Default indicator color", selection: colorBinding(nil), supportsOpacity: false).labelsHidden().disabled(model.preferences.glassIndicators) }
             ForEach(model.apps) { app in
                 LabeledContent {
                     HStack(spacing: 10) {
@@ -507,9 +523,9 @@ private struct SettingsRootView: View {
                 } label: { Text(app.name) }
             }
         } header: { Text("Colors") } footer: {
-            if model.preferences.glassIndicators { Text("Turn off Liquid Glass indicators to edit colors. Your choices are kept.") }
-            else if model.apps.isEmpty { Text("Stash an app to set its individual indicator color.") }
-            else { Text("Reset an app color to use the automatic color again.") }
+            if model.preferences.glassIndicators { Text("Turn off Liquid Glass indicators to edit colors.") }
+            else if model.apps.isEmpty { Text("Stash a window to set its app’s indicator color.") }
+            else { Text("Reset a custom color to use the automatic color.") }
         }
     }
 

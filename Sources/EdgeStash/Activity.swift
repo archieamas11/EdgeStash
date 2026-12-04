@@ -2,8 +2,65 @@ import AppKit
 import ApplicationServices
 import EdgeStashCore
 
+final class OutsideClickOverlay: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(onClick: @escaping () -> Void) {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .floating
+        isOpaque = false
+        backgroundColor = .clear
+        ignoresMouseEvents = false
+        hasShadow = false
+        hidesOnDeactivate = false
+        isExcludedFromWindowsMenu = true
+        isReleasedWhenClosed = false
+        collectionBehavior = [.stationary, .ignoresCycle]
+        contentView = Surface(onClick: onClick)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+    private final class Surface: NSView {
+        let onClick: () -> Void
+
+        init(onClick: @escaping () -> Void) {
+            self.onClick = onClick
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {}
+        override func rightMouseDown(with event: NSEvent) {}
+        override func otherMouseDown(with event: NSEvent) {}
+        override func mouseUp(with event: NSEvent) { onClick() }
+        override func rightMouseUp(with event: NSEvent) { onClick() }
+        override func otherMouseUp(with event: NSEvent) { onClick() }
+    }
+
+    static func frames(in screen: CGRect, excluding openings: [CGRect]) -> [CGRect] {
+        openings.reduce([screen]) { regions, opening in
+            regions.flatMap { region -> [CGRect] in
+                let cut = region.intersection(opening)
+                guard !cut.isEmpty else { return [region] }
+                return [
+                    CGRect(x: region.minX, y: region.minY, width: region.width, height: cut.minY - region.minY),
+                    CGRect(x: region.minX, y: cut.maxY, width: region.width, height: region.maxY - cut.maxY),
+                    CGRect(x: region.minX, y: cut.minY, width: cut.minX - region.minX, height: cut.height),
+                    CGRect(x: cut.maxX, y: cut.minY, width: region.maxX - cut.maxX, height: cut.height)
+                ].filter { !$0.isEmpty }
+            }
+        }
+    }
+}
+
 extension AppDelegate {
     func stopActivity() {
+        outsideClickClosing = nil
+        clearOutsideClickOverlays()
         timer?.invalidate(); timer = nil; pollingInterval = nil
         missionControlTimer?.invalidate(); missionControlTimer = nil; isMissionControlActive = false
         pointerWork?.cancel(); pointerWork = nil
@@ -17,6 +74,7 @@ extension AppDelegate {
 
     func updateActivity() {
         guard !isSleeping, !entries.isEmpty else { stopActivity(); return }
+        updateOutsideClickOverlays()
         if missionControlTimer == nil {
             let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMissionControl() }
             timer.tolerance = 0.02
@@ -62,7 +120,8 @@ extension AppDelegate {
             // Let the outside click reach its destination before checking who owns focus.
             if !targets.isEmpty {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isSleeping, self.wakeRecoveryWork == nil, self.preferences.dismissMode != .escape else { return }
+                    guard let self, !self.isSleeping, !self.isMissionControlActive, self.wakeRecoveryWork == nil,
+                          self.cursorModeDismissesOnClick else { return }
                     for entry in targets where entry.revealed && entry.scope.isActive && self.entries.contains(where: { $0 === entry }) {
                         self.perform { try self.hide(entry) }
                     }
@@ -73,11 +132,15 @@ extension AppDelegate {
         if event.type == .leftMouseDown || event.type == .leftMouseUp { schedulePinRaise() }
     }
 
+    private var cursorModeDismissesOnClick: Bool {
+        preferences.dismissMode == .pointerLeaves && !preferences.waitForStationaryCursor
+    }
+
     func outsideClickTargets(at point: CGPoint) -> [StashedWindow] {
-        guard !isSleeping, wakeRecoveryWork == nil, preferences.dismissMode != .escape else { return [] }
+        guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil, cursorModeDismissesOnClick else { return [] }
         let active = activeEntries
         // Indicator clicks keep stacks stable while revealing or cycling another window.
-        if active.contains(where: { $0.tab.isVisible && $0.tab.frame.contains(point) }) { return [] }
+        if active.contains(where: { $0.tab.isVisible && !$0.tab.isExiting && $0.tab.frame.contains(point) }) { return [] }
         return active.filter { entry in
             guard entry.revealed else { return false }
             if entry.isTransitioning && entry.revealTriggerFrame?.contains(point) == true { return false }
@@ -85,6 +148,55 @@ extension AppDelegate {
                 ? ((entry.animation != nil ? try? frame(of: entry.element) : nil) ?? presentationFrame(for: entry))
                 : entry.geometry.displayedFrame
             return !flip(frame, primaryHeight: primaryHeight).contains(point)
+        }
+    }
+
+    func updateOutsideClickOverlays() {
+        guard preferences.dismissMode == .outsideClick, !isSleeping, !isMissionControlActive,
+              wakeRecoveryWork == nil, displayRecoveryWork == nil else { clearOutsideClickOverlays(); return }
+        let revealed = activeEntries.filter(\.revealed)
+        guard !revealed.isEmpty || outsideClickClosing != nil else { clearOutsideClickOverlays(); return }
+
+        // Leave real windows exposed, while the overlays sit above ordinary background windows.
+        var openings = revealed.flatMap { entry -> [CGRect] in
+            let current = entry.isTransitioning ? (try? frame(of: entry.element)) ?? presentationFrame(for: entry) : entry.geometry.displayedFrame
+            let displayed = flip(current, primaryHeight: primaryHeight)
+            guard entry.isTransitioning else { return [displayed] }
+            return [displayed, flip(presentationFrame(for: entry), primaryHeight: primaryHeight)]
+        }
+        if NSApp.isActive, let settings = settingsController?.window, settings.isVisible { openings.append(settings.frame) }
+        let frames = NSScreen.screens.flatMap { OutsideClickOverlay.frames(in: $0.visibleFrame, excluding: openings) }
+        while outsideClickOverlays.count > frames.count { outsideClickOverlays.removeLast().close() }
+        for (index, frame) in frames.enumerated() {
+            if index == outsideClickOverlays.count {
+                outsideClickOverlays.append(OutsideClickOverlay { [weak self] in self?.dismissFromOutsideOverlay() })
+            }
+            let panel = outsideClickOverlays[index]
+            if panel.frame != frame { panel.setFrame(frame, display: true) }
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+                panel.displayIfNeeded()
+            }
+        }
+    }
+
+    func clearOutsideClickOverlays() {
+        outsideClickOverlays.forEach { $0.close() }
+        outsideClickOverlays.removeAll()
+    }
+
+    func dismissFromOutsideOverlay() {
+        guard preferences.dismissMode == .outsideClick, outsideClickClosing == nil, !isSleeping, !isMissionControlActive else { return }
+        let revealed = activeEntries.filter(\.revealed)
+        let focused = frontmostWindow()?.window
+        guard let entry = revealed.first(where: { entry in focused.map { CFEqual($0, entry.element) } ?? false })
+            ?? revealed.first(where: { $0 === lastRevealed }) ?? revealed.last else { return }
+
+        outsideClickClosing = entry
+        perform { try hide(entry) }
+        if outsideClickClosing === entry && !entry.isTransitioning {
+            outsideClickClosing = nil
+            updateOutsideClickOverlays()
         }
     }
 

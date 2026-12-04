@@ -18,6 +18,10 @@ func checkPreferences() {
     precondition(legacy.showAppIcon && !legacy.useAppBrandColor)
     precondition(legacy.appIconSize == 32 && !legacy.glassIndicators)
     precondition(legacy.windowAnimation == .expand)
+    precondition(!defaults.hapticOnReveal && !legacy.hapticOnReveal)
+    precondition(!defaults.waitForStationaryCursor && !legacy.waitForStationaryCursor)
+    precondition(!defaults.waitForStationaryHover && !legacy.waitForStationaryHover)
+    precondition(legacy.stationaryRevealMilliseconds == 180 && legacy.stationaryHideMilliseconds == 180)
     let unknownAnimation = try! JSONDecoder().decode(Preferences.self, from: Data(#"{"windowAnimation":"future"}"#.utf8))
     precondition(unknownAnimation.windowAnimation == .expand)
     precondition(!legacy.blurBackground && !legacy.dimBackground)
@@ -26,6 +30,11 @@ func checkPreferences() {
     var branded = defaults
     branded.useAppBrandColor = true; branded.showAppIcon = false
     branded.openOnHover = false; branded.showMenuBarIcon = false; branded.dismissMode = .outsideClick
+    branded.hapticOnReveal = true
+    branded.waitForStationaryCursor = true
+    branded.waitForStationaryHover = true
+    branded.stationaryRevealMilliseconds = 35
+    branded.stationaryHideMilliseconds = 80
     branded.indicatorHeight = 80; branded.indicatorCornerRadius = 0; branded.indicatorGap = 12
     branded.indicatorAnchors = ["sample|1|left": 0.75]
     branded.windowAnimation = .slide
@@ -39,12 +48,14 @@ func checkPreferences() {
     invalid.indicatorWidth = .infinity
     invalid.appIconSize = .nan
     invalid.animationDuration = 100; invalid.showDelay = -1; invalid.hideDelay = .nan
+    invalid.stationaryRevealMilliseconds = -5; invalid.stationaryHideMilliseconds = 1500
     invalid.indicatorColor = "bad"; invalid.appColors = ["valid": "#ff0088", "invalid": "oops"]
     invalid.shortcuts[ShortcutAction.stashRight.rawValue] = defaults.shortcuts[ShortcutAction.stashLeft.rawValue]
     invalid.indicatorHeight = .nan; invalid.indicatorCornerRadius = 100; invalid.indicatorGap = -1
     invalid.indicatorAnchors = ["valid": 1.4, "invalid": .infinity]
     invalid.backgroundBlur = 142; invalid.backgroundOpacity = -5
     invalid.normalize()
+    precondition(invalid.stationaryRevealMilliseconds == 0 && invalid.stationaryHideMilliseconds == 1000)
     precondition(invalid.backgroundBlur == 100 && invalid.backgroundOpacity == 0)
     precondition(invalid.indicatorHeight == 48 && invalid.indicatorCornerRadius == 24 && invalid.indicatorGap == 0)
     precondition(invalid.indicatorAnchors == ["valid": 1])

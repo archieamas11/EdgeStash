@@ -264,9 +264,19 @@ import EdgeStashCore
             while motionPanel.isSliding && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
             precondition(!motionPanel.isSliding && framesMatch(motionPanel.frame, cocoaTarget, tolerance: 1),
                 "A native note slide must finish at its exact reserved slot on all four edges")
+            motionPanel.slideOut(to: origin, duration: 0.08)
+            precondition(motionPanel.isExiting && motionPanel.ignoresMouseEvents,
+                "An exiting indicator must slide without intercepting clicks")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            precondition(motionPanel.isExiting && motionPanel.frame != cocoaTarget,
+                "The indicator must move toward the edge before hiding")
+            let exitDeadline = Date().addingTimeInterval(0.5)
+            while motionPanel.isSliding && Date() < exitDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            precondition(!motionPanel.isVisible && !motionPanel.ignoresMouseEvents && framesMatch(motionPanel.frame, origin, tolerance: 1),
+                "The indicator must finish outside its edge and reset input handling")
         }
         motionPanel.present(at: CGRect(x: 0, y: 0, width: 30, height: 48), from: CGRect(x: -30, y: 0, width: 30, height: 48), duration: 1)
-        motionPanel.cancelEntrance()
+        motionPanel.cancelSlide()
         precondition(!motionPanel.isSliding && motionPanel.isVisible, "Starting a drag must cancel the return slide without hiding the indicator")
         motionPanel.present(at: CGRect(x: 0, y: 0, width: 30, height: 48), from: CGRect(x: -30, y: 0, width: 30, height: 48), duration: 1)
         motionPanel.orderOut(nil)
@@ -414,21 +424,45 @@ import EdgeStashCore
         let outsideClick = CGPoint(x: clickFrame.maxX + 50, y: clickFrame.maxY + 50)
         precondition(controller.outsideClickTargets(at: outsideClick).first === wakeEntry,
             "An outside click must dismiss immediately in cursor mode")
+        controller.preferences.waitForStationaryCursor = true
+        precondition(controller.outsideClickTargets(at: outsideClick).isEmpty,
+            "Stationary cursor mode must wait instead of reacting to outside clicks")
         controller.preferences.dismissMode = .outsideClick
-        wakeEntry.leftSince = Date.distantPast
         controller.preferences.openOnHover = false
         controller.tick()
         precondition(wakeEntry.revealed, "Pointer movement and the hide delay must have no effect in outside-click mode")
-        precondition(controller.outsideClickTargets(at: outsideClick).first === wakeEntry,
-            "Outside-click mode must dismiss on a click outside")
-        precondition(controller.outsideClickTargets(at: CGPoint(x: clickFrame.midX, y: clickFrame.midY)).isEmpty,
-            "Outside-click mode must allow clicks inside the window")
+        precondition(controller.outsideClickTargets(at: outsideClick).isEmpty,
+            "Outside-click mode must use the overlay instead of observing delivered clicks")
+        let inside = CGPoint(x: clickFrame.midX, y: clickFrame.midY)
+        precondition(controller.outsideClickOverlays.allSatisfy { !$0.frame.contains(inside) },
+            "The overlay must leave the revealed window interactive")
+        guard let overlay = controller.outsideClickOverlays.first(where: { $0.frame.contains(outsideClick) }) else {
+            preconditionFailure("The overlay must cover the desktop outside the revealed window")
+        }
+        precondition(!overlay.canBecomeKey && !overlay.canBecomeMain,
+            "An outside-click overlay must never take keyboard focus")
         wakeTab.setFrame(CGRect(x: outsideClick.x - 5, y: outsideClick.y - 5, width: 10, height: 10), display: true)
         wakeTab.orderFrontRegardless()
-        precondition(controller.outsideClickTargets(at: outsideClick).isEmpty,
-            "Indicator clicks must not dismiss another revealed stash")
+        precondition(wakeTab.level.rawValue > overlay.level.rawValue, "Indicators must remain clickable above the overlay")
         wakeTab.orderOut(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        precondition(NSWindow.windowNumber(at: outsideClick, belowWindowWithWindowNumber: 0) == overlay.windowNumber,
+            "WindowServer must route an outside click to the invisible overlay")
+        var outsidePresses = 0
+        let inputOverlay = OutsideClickOverlay { outsidePresses += 1 }
+        inputOverlay.setFrame(CGRect(x: outsideClick.x, y: outsideClick.y, width: 20, height: 20), display: true)
+        inputOverlay.orderFrontRegardless()
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp] {
+            inputOverlay.sendEvent(NSEvent.mouseEvent(with: type, location: CGPoint(x: 10, y: 10), modifierFlags: [],
+                timestamp: 0, windowNumber: inputOverlay.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        precondition(outsidePresses == 2 && !inputOverlay.isKeyWindow,
+            "Outside clicks must fire once per release without activating the overlay")
+        inputOverlay.close()
         controller.preferences.dismissMode = .escape
+        controller.updateOutsideClickOverlays()
+        precondition(controller.outsideClickOverlays.isEmpty, "Leaving outside-click mode must remove its input overlays")
+        print("Passed transparent outside-click routing, nonactivating click handling, indicator access, and overlay teardown checks.")
         precondition(controller.outsideClickTargets(at: outsideClick).isEmpty,
             "Outside-click dismissal must not change Escape mode")
         wakeEntry.revealed = true; controller.lastRevealed = wakeEntry

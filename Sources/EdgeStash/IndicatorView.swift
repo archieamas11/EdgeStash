@@ -2,9 +2,10 @@ import AppKit
 import EdgeStashCore
 
 final class TabPanel: NSPanel {
-    private var entranceTimer: Timer?
-    private var entranceTarget: CGRect?
-    var isSliding: Bool { entranceTimer != nil }
+    private var slideTimer: Timer?
+    private var slideTarget: CGRect?
+    var isSliding: Bool { slideTimer != nil }
+    var isExiting: Bool { ignoresMouseEvents && isSliding }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -17,35 +18,49 @@ final class TabPanel: NSPanel {
     required init?(coder: NSCoder) { nil }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
-    func cancelEntrance() {
-        entranceTimer?.invalidate(); entranceTimer = nil; entranceTarget = nil
+    func cancelSlide() {
+        slideTimer?.invalidate(); slideTimer = nil; slideTarget = nil
+        ignoresMouseEvents = false
     }
 
     func place(at target: CGRect) {
-        if isSliding, entranceTarget == target { return }
-        cancelEntrance()
+        if isSliding, slideTarget == target { return }
+        cancelSlide()
         if frame != target { setFrame(target, display: true) }
     }
 
     func present(at target: CGRect, from origin: CGRect? = nil, duration: Double = 0) {
-        cancelEntrance()
+        cancelSlide()
         guard let origin, duration > 0 else { place(at: target); orderFrontRegardless(); return }
         setFrame(origin, display: true); orderFrontRegardless()
-        entranceTarget = target
+        startSlide(from: origin, to: target, duration: duration)
+    }
+
+    func slideOut(to target: CGRect, duration: Double) {
+        guard isVisible else { return }
+        cancelSlide()
+        ignoresMouseEvents = true
+        startSlide(from: frame, to: target, duration: duration)
+    }
+
+    private func startSlide(from origin: CGRect, to target: CGRect, duration: Double) {
+        slideTarget = target
         let started = ProcessInfo.processInfo.systemUptime
         let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let progress = min(1, (ProcessInfo.processInfo.systemUptime - started) / duration)
-            // The indicator only moves here. Its content was drawn before ordering the panel.
             let next = slideFrame(from: origin, to: target, progress: progress)
             self.setFrameOrigin(next.origin)
-            if progress >= 1 { self.cancelEntrance() }
+            if progress >= 1 {
+                if self.isExiting { self.orderOut(nil) }
+                else { self.cancelSlide() }
+            }
         }
-        entranceTimer = timer; RunLoop.main.add(timer, forMode: .common)
+        slideTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
 
-    override func orderOut(_ sender: Any?) { cancelEntrance(); super.orderOut(sender) }
-    override func close() { cancelEntrance(); super.close() }
+    override func orderOut(_ sender: Any?) { cancelSlide(); super.orderOut(sender) }
+    override func close() { cancelSlide(); super.close() }
 }
 
 private final class ScopeWindow: NSWindow {

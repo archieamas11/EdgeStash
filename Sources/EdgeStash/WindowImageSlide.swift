@@ -189,11 +189,10 @@ extension AppDelegate {
         return closing ? entry.edge.hiddenFrame(compact, screen: entry.screen, sliver: 0) : compact
     }
 
-    func revealWithImageSlide(_ entry: StashedWindow, to destination: CGRect) {
+    func revealWithImageSlide(_ entry: StashedWindow, from current: CGRect, to destination: CGRect) {
         MainActor.assumeIsolated {
             let slide = WindowImageSlide()
             entry.imageSlide = slide
-            let expected = try? frame(of: entry.element)
             let title = attribute(entry.element, kAXTitleAttribute) as? String ?? entry.recovery.title
             let pid = entry.recovery.pid
             let windowNumber = entry.windowNumber
@@ -203,8 +202,8 @@ extension AppDelegate {
             slide.start(from: origin, to: destination,
                 screen: entry.screen, primaryHeight: primaryHeight, duration: preferences.animationDuration,
                 capture: {
-                    guard #available(macOS 14.0, *), let expected else { return nil }
-                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: expected, displayScale: displayScale)
+                    guard #available(macOS 14.0, *) else { return nil }
+                    return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: current, displayScale: displayScale)
                 }, isValid: { [weak self, weak entry] in
                     guard let self, let entry else { return false }
                     return self.motionEnabled && entry.scope.isActive
@@ -214,15 +213,14 @@ extension AppDelegate {
                     self?.updateFocusBackdrops()
                 }, completion: { [weak self, weak entry, weak slide] completed in
                     guard let self, let entry, let slide, entry.imageSlide === slide else { return }
-                    entry.imageSlide = nil; entry.revealed = false
+                    entry.imageSlide = nil
                     if entry.scope.isActive && !self.isSleeping && self.wakeRecoveryWork == nil {
-                        do {
-                            try self.reveal(entry, animated: !completed, allowImageSlide: false)
-                            return
-                        } catch { self.report(error.localizedDescription) }
-                    } else {
-                        self.finishHiding(entry, returnFocus: false)
+                        let target = completed ? destination : self.presentationFrame(for: entry)
+                        self.presentRevealedWindow(entry, at: target, animated: !completed)
+                        return
                     }
+                    entry.revealed = false
+                    self.finishHiding(entry, returnFocus: false)
                     self.layoutTabs()
                 })
         }

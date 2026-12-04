@@ -35,11 +35,19 @@ public struct Shortcut: Codable, Equatable {
 }
 
 public struct Preferences: Codable, Equatable {
+    public static let stationaryDelayRange: ClosedRange<Double> = 0...1000
+    public static let defaultStationaryDelayMilliseconds = 180.0
+
     public var enabled = true
     public var showMenuBarIcon = true
     public var stackByApp = true
     public var openOnHover = true
+    public var waitForStationaryHover = false
+    public var stationaryRevealMilliseconds = defaultStationaryDelayMilliseconds
+    public var hapticOnReveal = false
     public var dismissMode: DismissMode = .pointerLeaves
+    public var waitForStationaryCursor = false
+    public var stationaryHideMilliseconds = defaultStationaryDelayMilliseconds
     public var animate = true
     public var windowAnimation = WindowAnimation.expand
     public var animationDuration = 0.22
@@ -76,8 +84,10 @@ public struct Preferences: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case showMenuBarIcon
-        case enabled, stackByApp, openOnHover, dismissMode, animate, animationDuration, showDelay, hideDelay
+        case enabled, stackByApp, openOnHover, hapticOnReveal, dismissMode, animate, animationDuration, showDelay, hideDelay
         case windowAnimation
+        case waitForStationaryCursor, waitForStationaryHover
+        case stationaryRevealMilliseconds, stationaryHideMilliseconds
         case blurBackground, backgroundBlur, dimBackground, backgroundOpacity
         case indicatorHeight, indicatorCornerRadius, indicatorGap, indicatorAnchors
         case fullEdgeIndicators, indicatorDragModifier
@@ -91,7 +101,12 @@ public struct Preferences: Codable, Equatable {
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
         stackByApp = try values.decodeIfPresent(Bool.self, forKey: .stackByApp) ?? stackByApp
         openOnHover = try values.decodeIfPresent(Bool.self, forKey: .openOnHover) ?? openOnHover
+        waitForStationaryHover = try values.decodeIfPresent(Bool.self, forKey: .waitForStationaryHover) ?? waitForStationaryHover
+        stationaryRevealMilliseconds = try values.decodeIfPresent(Double.self, forKey: .stationaryRevealMilliseconds) ?? stationaryRevealMilliseconds
+        hapticOnReveal = try values.decodeIfPresent(Bool.self, forKey: .hapticOnReveal) ?? hapticOnReveal
         if let raw = try values.decodeIfPresent(String.self, forKey: .dismissMode), let mode = DismissMode(rawValue: raw) { dismissMode = mode }
+        waitForStationaryCursor = try values.decodeIfPresent(Bool.self, forKey: .waitForStationaryCursor) ?? waitForStationaryCursor
+        stationaryHideMilliseconds = try values.decodeIfPresent(Double.self, forKey: .stationaryHideMilliseconds) ?? stationaryHideMilliseconds
         animate = try values.decodeIfPresent(Bool.self, forKey: .animate) ?? animate
         if let raw = try values.decodeIfPresent(String.self, forKey: .windowAnimation),
            let style = WindowAnimation(rawValue: raw) { windowAnimation = style }
@@ -126,6 +141,8 @@ public struct Preferences: Codable, Equatable {
         backgroundOpacity = bounded(backgroundOpacity, 0...100, fallback: 45)
         showDelay = bounded(showDelay, 0...1, fallback: 0.15)
         hideDelay = bounded(hideDelay, 0...2, fallback: 0.35)
+        stationaryRevealMilliseconds = bounded(stationaryRevealMilliseconds, Self.stationaryDelayRange, fallback: Self.defaultStationaryDelayMilliseconds).rounded()
+        stationaryHideMilliseconds = bounded(stationaryHideMilliseconds, Self.stationaryDelayRange, fallback: Self.defaultStationaryDelayMilliseconds).rounded()
         indicatorWidth = bounded(indicatorWidth, 0...48, fallback: 24)
         if !["shift", "option", "control", "command"].contains(indicatorDragModifier) { indicatorDragModifier = "shift" }
         indicatorHeight = bounded(indicatorHeight, 24...320, fallback: 48)

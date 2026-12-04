@@ -24,4 +24,45 @@ func checkHoverIntent() {
     precondition(hit(CGPoint(x: 10, y: 170), time: 8, targets: [b]) == "b",
         "Leaving and entering a note must allow a new reveal")
     print("Passed hover exit/reentry, target replacement, dwell, slide serialization, and drag suppression checks.")
+
+    var leave = PointerLeaveIntent()
+    func remaining(x: CGFloat, time: Double, delay: Double = 0.35, pause: Double? = 0.18) -> Double {
+        leave.remainingDelay(pointer: CGPoint(x: x, y: 0), now: time, hideDelay: delay, stationaryDelay: pause)
+    }
+    precondition(remaining(x: 0, time: 0) == 0.35)
+    precondition(remaining(x: 3, time: 0.23) > 0)
+    precondition(remaining(x: 4, time: 0.31) > 0, "One point of jitter must not re-anchor the cursor")
+    precondition(remaining(x: 5, time: 0.38) > 0, "Slow movement must accumulate and reset the stationary delay")
+    precondition(remaining(x: 5, time: 0.55) > 0)
+    precondition(remaining(x: 5, time: 0.57) == 0)
+    leave = PointerLeaveIntent()
+    precondition(remaining(x: 0, time: 1, delay: 0) == 0.18)
+    precondition(remaining(x: 1, time: 1.19, delay: 0) == 0, "Jitter must not indefinitely hold a stash open")
+    leave = PointerLeaveIntent()
+    precondition(remaining(x: 0, time: 2, delay: 0, pause: nil) == 0)
+    leave = PointerLeaveIntent()
+    precondition(remaining(x: 0, time: 0, delay: 0, pause: 0.035) == 0.035)
+    precondition(remaining(x: 0, time: 0.036, delay: 0, pause: 0.035) == 0)
+    print("Passed pointer leave checks for stationary timing, movement, jitter, and unchanged immediate dismissal.")
+
+    hover.cancel()
+    func stationaryHover(_ x: CGFloat, _ y: CGFloat, at time: Double, delay: Double = 0.10, pause: Double = 0.18) -> String? {
+        hover.target(pointer: CGPoint(x: x, y: y), targets: [a, b], now: time, delay: delay,
+                     transitioning: false, mouseDown: false, stationaryDelay: pause)
+    }
+    precondition(stationaryHover(10, 110, at: 0) == nil)
+    precondition(stationaryHover(13, 110, at: 0.12) == nil, "Movement must restart the stationary timer after the reveal delay")
+    precondition(stationaryHover(14, 110, at: 0.22) == nil, "Small jitter must keep waiting until the stationary delay expires")
+    precondition(stationaryHover(14, 110, at: 0.31) == "a", "Small jitter must not extend the wait")
+    precondition(stationaryHover(10, 170, at: 0.40, delay: 0.50) == nil)
+    precondition(stationaryHover(10, 170, at: 0.62, delay: 0.50) == nil, "The full reveal delay must still apply")
+    precondition(stationaryHover(10, 170, at: 0.92, delay: 0.50) == "b")
+    hover.cancel()
+    precondition(stationaryHover(10, 110, at: 1.0, delay: 0) == nil)
+    precondition(stationaryHover(10, 170, at: 1.3, delay: 0) == nil, "Changing indicators must restart the stationary timer")
+    precondition(stationaryHover(10, 170, at: 1.5, delay: 0) == "b")
+    hover.cancel()
+    precondition(stationaryHover(10, 110, at: 0, delay: 0, pause: 0.025) == nil)
+    precondition(stationaryHover(10, 110, at: 0.026, delay: 0, pause: 0.025) == "a")
+    print("Passed stationary hover checks for movement, jitter, indicator changes, and concurrent reveal delay.")
 }
