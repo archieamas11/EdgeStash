@@ -975,6 +975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let panel = panels[ObjectIdentifier(entry)] else { continue }
             let cocoaFrame = flip(panel, primaryHeight: primaryHeight)
             group.forEach { $0.noteFrame = cocoaFrame }
+            entry.tab.setIndicatorEdge(entry.edge)
             if entry.tab.isExiting {
                 guard visibleIndicatorIDs.contains(ObjectIdentifier(entry)) else { continue }
                 entry.tab.orderOut(nil)

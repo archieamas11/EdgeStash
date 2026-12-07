@@ -240,8 +240,27 @@ import EdgeStashCore
                 let dragged = flip(first.tab.frame, primaryHeight: controller.primaryHeight)
                 precondition(dragged.maxY == first.screen.maxY && !dragged.intersects(dock), "Dragging across the Dock must clamp sideways, never above it")
             }
-            precondition(first.tab.level.rawValue > Int(CGWindowLevelForKey(.mainMenuWindow)) && first.tab.level.rawValue > Int(CGWindowLevelForKey(.dockWindow)),
-                "Stash indicators must be above the menu bar and Dock window levels")
+            let systemLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(edge == .top ? .mainMenuWindow : .dockWindow)))
+            precondition(first.tab.level < systemLevel && first.tab.level > .floating,
+                "System controls must receive clicks first, while stash indicators stay above outside-click overlays")
+
+            // Exercise WindowServer routing with overlapping windows at the production levels.
+            let probeFrame = CGRect(x: screen.midX - 30, y: screen.midY - 15, width: 60, height: 30)
+            let systemControl = NSPanel(contentRect: probeFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            systemControl.level = systemLevel
+            let tab = TabPanel(contentRect: probeFrame.offsetBy(dx: 30, dy: 0), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            tab.setIndicatorEdge(edge)
+            systemControl.orderFrontRegardless()
+            tab.orderFrontRegardless()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let overlap = CGPoint(x: probeFrame.maxX - 10, y: probeFrame.midY)
+            let exposedTab = CGPoint(x: probeFrame.maxX + 10, y: probeFrame.midY)
+            precondition(NSWindow.windowNumber(at: overlap, belowWindowWithWindowNumber: 0) == systemControl.windowNumber,
+                "A click shared with the indicator must go to the system control")
+            precondition(NSWindow.windowNumber(at: exposedTab, belowWindowWithWindowNumber: 0) == tab.windowNumber,
+                "An exposed indicator must still receive clicks")
+            tab.close()
+            systemControl.close()
             let shown = controller.presentationFrame(for: first)
             precondition(controller.visibleScreen(for: first).contains(shown), "Real app windows must still fit within usable bounds")
         }

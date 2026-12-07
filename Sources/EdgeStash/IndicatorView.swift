@@ -2,6 +2,9 @@ import AppKit
 import EdgeStashCore
 
 final class TabPanel: NSPanel {
+    private static let horizontalLevel = NSWindow.Level(rawValue:
+        Int(min(CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.dockWindow))) - 1)
+
     private var slideTimer: Timer?
     private var slideTarget: CGRect?
     var isSliding: Bool { slideTimer != nil }
@@ -17,6 +20,11 @@ final class TabPanel: NSPanel {
     }
     required init?(coder: NSCoder) { nil }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+    func setIndicatorEdge(_ edge: Edge) {
+        let indicatorLevel: NSWindow.Level = edge == .top || edge == .bottom ? Self.horizontalLevel : .popUpMenu
+        if level != indicatorLevel { level = indicatorLevel }
+    }
 
     func cancelSlide() {
         slideTimer?.invalidate(); slideTimer = nil; slideTarget = nil
