@@ -65,13 +65,26 @@ final class FocusBackdrop: NSPanel {
     }
 
     func fade(to opacity: CGFloat, duration: Double, completion: (() -> Void)? = nil) {
-        guard opacity != targetAlpha || duration == 0 else { return }
+        if duration <= 0 {
+            let changed = targetAlpha != opacity || alphaValue != opacity
+            targetAlpha = opacity
+            if changed {
+                fadeGeneration += 1
+                alphaValue = opacity
+            }
+            completion?()
+            return
+        }
+        guard opacity != targetAlpha else { return }
         targetAlpha = opacity
         fadeGeneration += 1
         let generation = fadeGeneration
+        let curve = opacity > 0
+            ? CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+            : CAMediaTimingFunction(controlPoints: 0.42, 0, 0.55, 1)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.timingFunction = curve
             animator().alphaValue = opacity
         } completionHandler: { [weak self] in
             guard self?.fadeGeneration == generation else { return }
@@ -126,7 +139,7 @@ extension AppDelegate {
             }
 
             let displayEntries = revealed.filter { $0.screen == displayFrame }
-            let realStashes = realWindowIDs(for: displayEntries.filter { !$0.isShowingWindowImage })
+            let realStashes = realWindowIDs(for: displayEntries.filter { !$0.isShowingWindowImage || $0.isHandingOff })
             if !realStashes.isEmpty || displayEntries.contains(where: { $0.isShowingWindowImage }) {
                 let backdrop = focusBackdrops[id] ?? FocusBackdrop(frame: screen.visibleFrame)
                 focusBackdrops[id] = backdrop
@@ -134,7 +147,7 @@ extension AppDelegate {
                 backdrop.present(in: screen.visibleFrame, behind: anchor, blurStrength: blurStrength, dimOpacity: dimOpacity,
                     needsOrdering: needsOrdering, fadeDuration: fadeDuration)
             } else if let backdrop = focusBackdrops[id] {
-                if displayEntries.contains(where: { $0.holdsBackdropForCapture }) { continue }
+                if displayEntries.contains(where: { $0.holdsBackdropForCapture || $0.revealed }) { continue }
                 if fadeDuration == 0 {
                     focusBackdrops.removeValue(forKey: id)?.close()
                 } else {
@@ -143,7 +156,7 @@ extension AppDelegate {
                     let closing = active.filter { $0.screen == displayFrame && !$0.revealed && $0.animation != nil }
                     let (anchor, needsOrdering) = layerPlacement(under: realWindowIDs(for: closing), backdrop: backdrop)
                     backdrop.place(behind: anchor, needsOrdering: needsOrdering)
-                    backdrop.fade(to: 0, duration: fadeDuration) { [weak self, weak backdrop] in
+                    backdrop.fade(to: 0, duration: fadeDuration * 0.85) { [weak self, weak backdrop] in
                         guard let self, let backdrop, self.focusBackdrops[id] === backdrop else { return }
                         self.focusBackdrops.removeValue(forKey: id)?.close()
                     }

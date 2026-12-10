@@ -13,8 +13,10 @@ import EdgeStashCore
     private var transitionID: UUID?
 
     func start(from origin: CGRect, to destination: CGRect, screen: CGRect, primaryHeight: CGFloat, duration: Double,
-               closing: Bool = false, capture: @escaping () async -> CGImage?, isValid: @escaping () -> Bool,
-               prepare: @escaping () throws -> Void, completion: @escaping (Bool) -> Void) {
+               displayScale: CGFloat = 2, closing: Bool = false, handoffDelay: Double = 0,
+               capture: @escaping () async -> CGImage?, isValid: @escaping () -> Bool,
+               prepare: @escaping () throws -> Void, onArrive: (() -> Void)? = nil,
+               completion: @escaping (Bool) -> Void) {
         cancel()
         let id = UUID()
         transitionID = id
@@ -31,6 +33,7 @@ import EdgeStashCore
             guard let image, !viewport.isEmpty, isValid() else { self.finish(false, id: id); return }
 
             let panel = TabPanel(contentRect: flip(viewport, primaryHeight: primaryHeight), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.level = TabPanel.indicatorLevel
             panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
             panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false; panel.isReleasedWhenClosed = false
             panel.collectionBehavior = [.stationary, .ignoresCycle]
@@ -42,12 +45,19 @@ import EdgeStashCore
             let layer = CALayer()
             layer.contents = image
             layer.contentsGravity = .resize
+            layer.contentsScale = max(1, displayScale)
+            layer.minificationFilter = .trilinear
+            layer.magnificationFilter = .linear
             func localFrame(_ frame: CGRect) -> CGRect {
                 CGRect(x: frame.minX - viewport.minX, y: viewport.maxY - frame.maxY, width: frame.width, height: frame.height)
             }
             let startFrame = localFrame(origin)
             let endFrame = localFrame(destination)
             layer.frame = startFrame
+            let isScaling = startFrame.size != endFrame.size
+            let startOpacity: Float = isScaling && !closing ? 0.5 : 1.0
+            let endOpacity: Float = isScaling && closing ? 0.0 : 1.0
+            layer.opacity = startOpacity
             clipLayer.addSublayer(layer)
             self.panel = panel; self.imageLayer = layer
             panel.orderFrontRegardless(); panel.displayIfNeeded()
@@ -58,26 +68,48 @@ import EdgeStashCore
             let position = CABasicAnimation(keyPath: "position")
             position.fromValue = CGPoint(x: startFrame.midX, y: startFrame.midY)
             position.toValue = CGPoint(x: endFrame.midX, y: endFrame.midY)
-            let bounds = CABasicAnimation(keyPath: "bounds")
-            bounds.fromValue = CGRect(origin: .zero, size: startFrame.size)
-            bounds.toValue = CGRect(origin: .zero, size: endFrame.size)
             let motion = CAAnimationGroup()
             motion.duration = max(0.01, duration)
+            motion.fillMode = .forwards
+            motion.isRemovedOnCompletion = false
             position.duration = motion.duration
-            if startFrame.size == endFrame.size {
-                motion.animations = [position]
-            } else {
+            var animations: [CAAnimation] = [position]
+            if isScaling {
+                let bounds = CABasicAnimation(keyPath: "bounds")
+                bounds.fromValue = CGRect(origin: .zero, size: startFrame.size)
+                bounds.toValue = CGRect(origin: .zero, size: endFrame.size)
                 bounds.duration = motion.duration
-                motion.animations = [position, bounds]
+                animations.append(bounds)
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = startOpacity
+                opacity.toValue = endOpacity
+                opacity.duration = closing ? motion.duration : motion.duration * 0.6
+                opacity.fillMode = .forwards
+                animations.append(opacity)
             }
+            motion.animations = animations
             motion.timingFunction = closing
                 ? CAMediaTimingFunction(controlPoints: 0.42, 0, 0.55, 1)
                 : CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
 
             // A display reconfiguration can prevent the compositor callback from arriving.
+            var arrived = false
             let handoff = DispatchWorkItem { [weak self] in
-                guard let self, self.transitionID == id else { return }
-                self.finish(isValid(), id: id)
+                guard let self, self.transitionID == id, !arrived else { return }
+                arrived = true
+                let valid = isValid()
+                if valid, handoffDelay > 0, let onArrive {
+                    // Place the real window underneath while the stand-in holds the final frame.
+                    onArrive()
+                    let finalize = DispatchWorkItem { [weak self] in
+                        guard let self, self.transitionID == id else { return }
+                        self.finish(true, id: id)
+                    }
+                    self.timeout = finalize
+                    DispatchQueue.main.asyncAfter(deadline: .now() + handoffDelay, execute: finalize)
+                } else {
+                    self.finish(valid, id: id)
+                }
             }
             self.timeout = handoff
             DispatchQueue.main.asyncAfter(deadline: .now() + motion.duration + 0.2, execute: handoff)
@@ -87,6 +119,7 @@ import EdgeStashCore
                 DispatchQueue.main.async { handoff.perform() }
             }
             layer.frame = endFrame
+            layer.opacity = endOpacity
             layer.add(motion, forKey: "stashWindow")
             CATransaction.commit()
         }
@@ -109,10 +142,11 @@ import EdgeStashCore
         completion = nil
         captureTask?.cancel(); captureTask = nil
         timeout?.cancel(); timeout = nil
+        panel?.orderOut(nil)
+        panel?.close(); panel = nil
         imageLayer?.removeAllAnimations()
         imageLayer?.removeFromSuperlayer()
         imageLayer = nil
-        panel?.close(); panel = nil
     }
 
     deinit { MainActor.assumeIsolated { cancel() } }
@@ -141,9 +175,10 @@ func captureWindowImage(pid: pid_t, windowNumber: CGWindowID?, title: String, fr
         // Capture metadata may lag an offscreen move or expose a different title than Accessibility.
         guard let window = matchingCaptureWindow(candidates, windowNumber: windowNumber, expectedFrame: frame, title: title,
             windowID: \.windowID, frame: \.frame, windowTitle: \.title) else { return nil }
+        guard frame.width > 0, frame.height > 0 else { return nil }
         let configuration = SCStreamConfiguration()
-        let pixelBudget: CGFloat = 4_000_000
-        let scale = min(displayScale, 2, 3072 / max(frame.width, frame.height), sqrt(pixelBudget / (frame.width * frame.height)))
+        let pixelBudget: CGFloat = 16_000_000
+        let scale = min(displayScale, 2, 4096 / max(frame.width, frame.height), sqrt(pixelBudget / (frame.width * frame.height)))
         configuration.width = max(1, Int((frame.width * scale).rounded()))
         configuration.height = max(1, Int((frame.height * scale).rounded()))
         configuration.showsCursor = false; configuration.capturesAudio = false
@@ -199,8 +234,10 @@ extension AppDelegate {
             let displayScale = stashDisplay(for: entry)?.backingScaleFactor ?? 2
             let compactFrame = compactImageFrame(for: entry, window: destination)
             let origin = compactFrame ?? entry.edge.hiddenFrame(destination, screen: entry.screen, sliver: 0)
+            var prePositioned = false
             slide.start(from: origin, to: destination,
                 screen: entry.screen, primaryHeight: primaryHeight, duration: preferences.animationDuration,
+                displayScale: displayScale, handoffDelay: 0.05,
                 capture: {
                     guard #available(macOS 14.0, *) else { return nil }
                     return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: current, displayScale: displayScale)
@@ -211,10 +248,32 @@ extension AppDelegate {
                         && self.presentationFrame(for: entry) == destination
                 }, prepare: { [weak self] in
                     self?.updateFocusBackdrops()
+                }, onArrive: { [weak self, weak entry] in
+                    guard let self, let entry, entry.scope.isActive, !self.isSleeping, self.wakeRecoveryWork == nil else { return }
+                    if (try? move(entry.element, to: destination, resize: true)) != nil {
+                        prePositioned = true
+                        self.focusWindow(entry)
+                        entry.isHandingOff = true
+                        self.updateFocusBackdrops()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self, weak entry] in
+                            guard let self, let entry, entry.isHandingOff else { return }
+                            self.updateFocusBackdrops()
+                        }
+                    }
                 }, completion: { [weak self, weak entry, weak slide] completed in
                     guard let self, let entry, let slide, entry.imageSlide === slide else { return }
+                    entry.isHandingOff = false
                     entry.imageSlide = nil
                     if entry.scope.isActive && !self.isSleeping && self.wakeRecoveryWork == nil {
+                        if completed && prePositioned {
+                            let actual = (try? frame(of: entry.element)) ?? destination
+                            entry.geometry.didPresent(actual)
+                            entry.monitorGeometryAfter = Date().addingTimeInterval(0.15)
+                            self.schedulePinRaise()
+                            self.layoutTabs()
+                            self.retryFocusBackdrop(for: entry)
+                            return
+                        }
                         let target = completed ? destination : self.presentationFrame(for: entry)
                         self.presentRevealedWindow(entry, at: target, animated: !completed)
                         return
@@ -239,7 +298,7 @@ extension AppDelegate {
             let destination = compactFrame ?? entry.edge.hiddenFrame(origin, screen: entry.screen, sliver: 0)
             slide.start(from: origin, to: destination,
                 screen: entry.screen, primaryHeight: primaryHeight, duration: preferences.animationDuration,
-                closing: compactFrame != nil,
+                displayScale: displayScale, closing: compactFrame != nil,
                 capture: {
                     guard #available(macOS 14.0, *) else { return nil }
                     return await captureWindowImage(pid: pid, windowNumber: windowNumber, title: title, frame: origin, displayScale: displayScale)

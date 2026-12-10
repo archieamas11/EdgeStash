@@ -64,5 +64,14 @@ func checkHoverIntent() {
     hover.cancel()
     precondition(stationaryHover(10, 110, at: 0, delay: 0, pause: 0.025) == nil)
     precondition(stationaryHover(10, 110, at: 0.026, delay: 0, pause: 0.025) == "a")
+    precondition(hover.isBlocking, "Triggering hover must record a blocked region")
+    hover.clearBlockedIfOutside(CGPoint(x: 10, y: 110))
+    precondition(hover.isBlocking, "Pointer inside blocked region must keep it active")
+    hover.clearBlockedIfOutside(CGPoint(x: 200, y: 200))
+    precondition(!hover.isBlocking, "Pointer outside blocked region must clear it")
+    _ = hover.target(pointer: CGPoint(x: 10, y: 110), targets: [a], now: 10.0, delay: 0.25, transitioning: false, mouseDown: false)
+    if let rem = hover.remainingDelay(now: 10.1, delay: 0.25, stationaryDelay: nil) {
+        precondition(abs(rem - 0.15) < 0.001, "Remaining hover delay must report exact dwell time")
+    } else { preconditionFailure("Waiting hover intent must report remaining delay") }
     print("Passed stationary hover checks for movement, jitter, indicator changes, and concurrent reveal delay.")
 }

@@ -48,11 +48,14 @@ import EdgeStashCore
         let firstEntry = controller.entries[0]
         let secondEntry = controller.entries[1]
         controller.preferences.animate = true
+        precondition(controller.missionControlTimer == nil, "Idle state outside Mission Control must not run a separate Mission Control polling timer")
         controller.setMissionControlActive(true)
+        precondition(controller.missionControlTimer != nil, "Active Mission Control must poll promptly to detect exit")
         controller.layoutTabs()
         precondition(controller.entries.allSatisfy { !$0.tab.isVisible && $0.indicatorEntrancePending },
             "Mission Control must keep indicators hidden across layout passes and preserve their return animations")
         controller.setMissionControlActive(false)
+        precondition(controller.missionControlTimer == nil, "Leaving Mission Control must stop its dedicated timer")
         precondition(controller.entries.allSatisfy { $0.tab.isVisible && !$0.indicatorEntrancePending },
             "Leaving Mission Control must present each eligible indicator once")
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -180,6 +183,9 @@ import EdgeStashCore
             if let savedPreference { UserDefaults.standard.set(savedPreference, forKey: controller.preferencesKey) }
             else { UserDefaults.standard.removeObject(forKey: controller.preferencesKey) }
         }
+        controller.dragIndicator(first, center: proposed, finished: false)
+        precondition(abs(first.tab.frame.midY - proposed.y) <= 10 && first.tab.frame.minX == visibleScreen.minX,
+            "Dragging an indicator must provide live visual movement along its edge before release")
         controller.dragIndicator(first, center: proposed, finished: true)
         precondition(first.edge == .left && first.tab.frame.minX == visibleScreen.minX,
             "Repositioning must stay on its stashed edge despite horizontal pointer movement")
@@ -264,6 +270,105 @@ import EdgeStashCore
             let shown = controller.presentationFrame(for: first)
             precondition(controller.visibleScreen(for: first).contains(shown), "Real app windows must still fit within usable bounds")
         }
+        let menuLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)))
+        let dockLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)))
+        let probeIcon = NSImage(size: CGSize(width: 32, height: 32))
+        probeIcon.lockFocus(); NSColor.systemBlue.setFill(); NSRect(x: 0, y: 0, width: 32, height: 32).fill(); probeIcon.unlockFocus()
+        for edge in Edge.allCases {
+            first.edge = edge
+            controller.layoutTabs()
+            precondition(first.tab.level < menuLevel && first.tab.level < dockLevel && first.tab.level > .floating,
+                "Indicators on all four edges must sit below system menu bar and Dock while staying above outside-click overlays")
+
+            for systemLevel in [menuLevel, dockLevel] {
+                let probeFrame = CGRect(x: screen.midX - 30, y: screen.midY - 15, width: 60, height: 30)
+                let systemControl = NSPanel(contentRect: probeFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                systemControl.level = systemLevel
+                let tab = TabPanel(contentRect: probeFrame.offsetBy(dx: 30, dy: 0), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                tab.setIndicatorEdge(edge)
+                systemControl.orderFrontRegardless()
+                tab.orderFrontRegardless()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                let overlap = CGPoint(x: probeFrame.maxX - 10, y: probeFrame.midY)
+                let exposedTab = CGPoint(x: probeFrame.maxX + 10, y: probeFrame.midY)
+                precondition(NSWindow.windowNumber(at: overlap, belowWindowWithWindowNumber: 0) == systemControl.windowNumber,
+                    "A click shared with the indicator must go to the system control on all edges")
+                precondition(tab.ownsWindowNumber(NSWindow.windowNumber(at: exposedTab, belowWindowWithWindowNumber: 0)),
+                    "An exposed indicator must still receive clicks on all edges")
+                tab.close()
+                systemControl.close()
+            }
+
+            let bgFrame = CGRect(x: screen.midX - 150, y: screen.midY - 150, width: 300, height: 300)
+            let bgWindow = NSPanel(contentRect: bgFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            bgWindow.isReleasedWhenClosed = false
+            bgWindow.orderFrontRegardless()
+            let tabFrame: CGRect
+            switch edge {
+            case .left: tabFrame = CGRect(x: bgFrame.minX, y: bgFrame.minY, width: 44, height: 240)
+            case .right: tabFrame = CGRect(x: bgFrame.maxX - 44, y: bgFrame.minY, width: 44, height: 240)
+            case .top: tabFrame = CGRect(x: bgFrame.minX, y: bgFrame.maxY - 44, width: 240, height: 44)
+            case .bottom: tabFrame = CGRect(x: bgFrame.minX, y: bgFrame.minY, width: 240, height: 44)
+            }
+            let hitTab = TabPanel(contentRect: tabFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let hitButton = IndicatorButton(title: "", target: nil, action: nil)
+            hitButton.edge = edge
+            hitButton.thickness = 4
+            hitButton.showIcon = true
+            hitButton.iconSize = 32
+            hitButton.icon = probeIcon
+            hitTab.contentView = hitButton
+            hitTab.setIndicatorEdge(edge)
+            hitTab.place(at: tabFrame)
+            hitTab.orderFrontRegardless()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let barPoint: CGPoint
+            let transparentPoint: CGPoint
+            switch edge {
+            case .left:
+                barPoint = CGPoint(x: tabFrame.minX + 2, y: tabFrame.minY + 12)
+                transparentPoint = CGPoint(x: tabFrame.maxX - 8, y: tabFrame.minY + 12)
+            case .right:
+                barPoint = CGPoint(x: tabFrame.maxX - 2, y: tabFrame.minY + 12)
+                transparentPoint = CGPoint(x: tabFrame.minX + 8, y: tabFrame.minY + 12)
+            case .top:
+                barPoint = CGPoint(x: tabFrame.minX + 12, y: tabFrame.maxY - 2)
+                transparentPoint = CGPoint(x: tabFrame.minX + 12, y: tabFrame.minY + 8)
+            case .bottom:
+                barPoint = CGPoint(x: tabFrame.minX + 12, y: tabFrame.minY + 2)
+                transparentPoint = CGPoint(x: tabFrame.minX + 12, y: tabFrame.maxY - 8)
+            }
+            let iconScreenRect = hitTab.convertToScreen(hitButton.convert(hitButton.iconHitFrame, to: nil))
+            let iconPoint = CGPoint(x: iconScreenRect.midX, y: iconScreenRect.midY)
+
+            precondition(hitTab.ownsWindowNumber(NSWindow.windowNumber(at: barPoint, belowWindowWithWindowNumber: 0)),
+                "The visible bar must receive clicks on all four edges")
+            precondition(hitTab.ownsWindowNumber(NSWindow.windowNumber(at: iconPoint, belowWindowWithWindowNumber: 0)),
+                "The visible icon must receive clicks on all four edges")
+            precondition(NSWindow.windowNumber(at: transparentPoint, belowWindowWithWindowNumber: 0) == bgWindow.windowNumber,
+                "Transparent padding inside an indicator panel must pass clicks through on all four edges")
+
+            hitButton.thickness = 0
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            precondition(hitTab.ownsWindowNumber(NSWindow.windowNumber(at: iconPoint, belowWindowWithWindowNumber: 0)),
+                "Zero-thickness mode must keep the floating icon clickable")
+            precondition(NSWindow.windowNumber(at: barPoint, belowWindowWithWindowNumber: 0) == bgWindow.windowNumber,
+                "Zero-thickness mode with an icon must pass edge clicks away from the icon through")
+
+            hitButton.thickness = 4
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            hitTab.slideOut(to: tabFrame.offsetBy(dx: -40, dy: 0), duration: 0.2)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            precondition(NSWindow.windowNumber(at: iconPoint, belowWindowWithWindowNumber: 0) == bgWindow.windowNumber
+                && NSWindow.windowNumber(at: barPoint, belowWindowWithWindowNumber: 0) == bgWindow.windowNumber,
+                "An exiting indicator must immediately pass clicks through on both bar and icon")
+
+            hitTab.close()
+            bgWindow.close()
+        }
+        first.edge = .left
+        controller.layoutTabs()
         controller.stopActivity(); controller.entries.forEach { $0.tab.close() }; scope.marker.close()
         controller.entries = []; controller.updateActivity()
         precondition(controller.timer == nil && controller.globalMouseMonitor == nil && controller.localMouseMonitor == nil,
@@ -297,6 +402,13 @@ import EdgeStashCore
         motionPanel.present(at: CGRect(x: 0, y: 0, width: 30, height: 48), from: CGRect(x: -30, y: 0, width: 30, height: 48), duration: 1)
         motionPanel.cancelSlide()
         precondition(!motionPanel.isSliding && motionPanel.isVisible, "Starting a drag must cancel the return slide without hiding the indicator")
+        let relocated = CGRect(x: 0, y: 120, width: 30, height: 96)
+        motionPanel.place(at: relocated, animated: true, duration: 0.05)
+        precondition(motionPanel.isSliding, "Relocating a visible indicator with motion enabled must animate smoothly")
+        let relocateDeadline = Date().addingTimeInterval(0.5)
+        while motionPanel.isSliding && Date() < relocateDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!motionPanel.isSliding && framesMatch(motionPanel.frame, relocated, tolerance: 1),
+            "Animated slot relocation must interpolate both position and size to the exact target")
         motionPanel.present(at: CGRect(x: 0, y: 0, width: 30, height: 48), from: CGRect(x: -30, y: 0, width: 30, height: 48), duration: 1)
         motionPanel.orderOut(nil)
         precondition(!motionPanel.isSliding && !motionPanel.isVisible, "Hidden indicators must cancel their return timers")
@@ -500,10 +612,64 @@ import EdgeStashCore
         precondition(controller.handlePinnedPointer(type: .leftMouseDown, event: pinClick(.leftMouseDown, pid: foreignPID)), "An overlapping foreign app must not gain focus even inside the pinned window's cached bounds")
         _ = controller.handlePinnedPointer(type: .leftMouseUp, event: pinClick(.leftMouseUp, pid: foreignPID))
         precondition(!controller.handlePinnedPointer(type: .leftMouseDown, event: pinClick(.leftMouseDown, pid: record.pid)), "The pinned app and its dialogs must remain interactive")
+        let indicatorButton = IndicatorButton(title: "", target: nil, action: nil)
+        indicatorButton.edge = .left
+        indicatorButton.thickness = 4
+        indicatorButton.showIcon = true
+        indicatorButton.iconSize = 32
+        indicatorButton.icon = probeIcon
+        let probeTab = TabPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        probeTab.contentView = indicatorButton
+        let probeEntry = StashedWindow(element: AXUIElementCreateApplication(record.pid), recovery: record, edge: .left,
+            screen: flip(screen, primaryHeight: controller.primaryHeight), tab: probeTab, scope: wakeScope)
+        let secondTabFrame = CGRect(x: screen.minX, y: screen.midY - 120, width: 44, height: 240)
+        probeTab.place(at: secondTabFrame)
+        probeTab.orderFrontRegardless()
+        controller.entries = [wakeEntry, probeEntry]
+        let transparentTabPoint = CGPoint(x: secondTabFrame.maxX - 8, y: secondTabFrame.minY + 12)
+        let iconScreenRect = probeTab.convertToScreen(indicatorButton.convert(indicatorButton.iconHitFrame, to: nil))
+        let iconTabPoint = CGPoint(x: iconScreenRect.midX, y: iconScreenRect.midY)
+        let pinnedTransparentEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+            mouseCursorPosition: CGPoint(x: transparentTabPoint.x, y: controller.primaryHeight - transparentTabPoint.y), mouseButton: .left)!
+        pinnedTransparentEvent.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(foreignPID))
+        let pinnedIconEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+            mouseCursorPosition: CGPoint(x: iconTabPoint.x, y: controller.primaryHeight - iconTabPoint.y), mouseButton: .left)!
+        pinnedIconEvent.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(foreignPID))
+        precondition(controller.handlePinnedPointer(type: .leftMouseDown, event: pinnedTransparentEvent),
+            "Transparent indicator padding must not count as an interactive indicator hit in Escape mode")
+        _ = controller.handlePinnedPointer(type: .leftMouseUp, event: pinClick(.leftMouseUp, pid: foreignPID))
+        precondition(!controller.handlePinnedPointer(type: .leftMouseDown, event: pinnedIconEvent),
+            "The visible indicator icon must remain clickable in Escape mode")
+        controller.preferences.dismissMode = .pointerLeaves
+        controller.preferences.waitForStationaryCursor = false
+        precondition(controller.outsideClickTargets(at: transparentTabPoint).first === wakeEntry,
+            "Clicking transparent indicator padding must still dismiss a revealed window in cursor mode")
+        precondition(controller.outsideClickTargets(at: iconTabPoint).isEmpty,
+            "Clicking a visible indicator icon must keep the revealed stash workflow intact")
+        probeTab.close()
+        controller.entries = [wakeEntry]
         wakeEntry.revealed = false
         precondition(controller.pinnedFocusTarget == nil, "Hidden stashes must never steal focus")
         wakeEntry.revealed = true; controller.preferences.dismissMode = .pointerLeaves
         precondition(controller.pinnedFocusTarget == nil, "Pointer-dismissal mode must retain ordinary focus behavior")
+        controller.lastError = nil
+        controller.preferences.hideDelay = 0
+        controller.preferences.waitForStationaryCursor = false
+        wakeEntry.element = AXUIElementCreateSystemWide()
+        wakeEntry.geometry.didPresent(CGRect(x: -100000, y: -100000, width: 10, height: 10))
+        wakeEntry.revealTriggerFrame = nil
+        wakeEntry.pointerLeaveIntent = PointerLeaveIntent()
+        wakeEntry.autoHideRetryAfter = 0
+        controller.tick()
+        let firstRetryAfter = wakeEntry.autoHideRetryAfter
+        controller.tick()
+        controller.tick()
+        precondition(firstRetryAfter > ProcessInfo.processInfo.systemUptime
+            && wakeEntry.autoHideRetryAfter == firstRetryAfter
+            && controller.lastError != nil,
+            "Failed background auto-hide retries must back off without repeating on every tick")
+        wakeEntry.element = AXUIElementCreateApplication(record.pid)
+        wakeEntry.autoHideRetryAfter = 0
         wakeEntry.revealed = false
         controller.systemWillSleep()
         precondition(controller.wakeRecoveryWork == nil, "Sleeping again must cancel queued wake repairs")

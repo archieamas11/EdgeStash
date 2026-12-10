@@ -7,11 +7,25 @@ public struct HoverIntent<ID: Hashable> {
     private var stillness = PointerStillness()
     private var blockedRegion: CGRect?
     public var isWaiting: Bool { candidate != nil }
+    public var isBlocking: Bool { blockedRegion != nil }
 
     public init() {}
 
     public mutating func cancel(blocking region: CGRect? = nil) {
         candidate = nil; blockedRegion = region
+    }
+
+    public mutating func clearBlockedIfOutside(_ pointer: CGPoint) {
+        if let region = blockedRegion, !region.contains(pointer) {
+            blockedRegion = nil
+        }
+    }
+
+    public func remainingDelay(now: Double, delay: Double, stationaryDelay: Double?) -> Double? {
+        guard candidate != nil else { return nil }
+        let dwell = max(0, delay - (now - enteredAt))
+        guard let stationaryDelay else { return dwell }
+        return max(dwell, stillness.peekRemainingDelay(now: now, delay: stationaryDelay))
     }
 
     public mutating func target(pointer: CGPoint, targets: [(id: ID, frame: CGRect)], now: Double,
@@ -59,5 +73,10 @@ private struct PointerStillness {
             anchor = (pointer, now)
         }
         return max(0, delay - (now - (anchor?.time ?? now)))
+    }
+
+    func peekRemainingDelay(now: Double, delay: Double) -> Double {
+        guard let anchor else { return max(0, delay) }
+        return max(0, delay - (now - anchor.time))
     }
 }

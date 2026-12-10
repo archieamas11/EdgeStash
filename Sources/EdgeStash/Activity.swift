@@ -63,7 +63,7 @@ extension AppDelegate {
         clearOutsideClickOverlays()
         timer?.invalidate(); timer = nil; pollingInterval = nil
         missionControlTimer?.invalidate(); missionControlTimer = nil; isMissionControlActive = false
-        pointerWork?.cancel(); pointerWork = nil
+        pointerWork?.cancel(); pointerWork = nil; pointerWorkDeadline = nil
         raiseWork?.cancel(); raiseWork = nil
         wakeRecoveryWork?.cancel(); wakeRecoveryWork = nil
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
@@ -75,11 +75,15 @@ extension AppDelegate {
     func updateActivity() {
         guard !isSleeping, !entries.isEmpty else { stopActivity(); return }
         updateOutsideClickOverlays()
-        if missionControlTimer == nil {
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMissionControl() }
-            timer.tolerance = 0.02
-            missionControlTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
+        if isMissionControlActive {
+            if missionControlTimer == nil {
+                let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.checkMissionControl() }
+                timer.tolerance = 0.03
+                missionControlTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            missionControlTimer?.invalidate(); missionControlTimer = nil
         }
         if globalMouseMonitor == nil {
             let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
@@ -88,21 +92,27 @@ extension AppDelegate {
                 self?.pointerChanged(event); return event
             }
         }
-        let interval = entries.contains(where: { $0.revealed }) ? 0.12 : 0.5
+        let hasRevealed = entries.contains(where: { $0.revealed })
+        let interval = hasRevealed ? 0.12 : 0.5
         if pollingInterval != interval {
             timer?.invalidate(); pollingInterval = interval
             let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
-            timer.tolerance = interval / 4
+            timer.tolerance = hasRevealed ? 0.03 : 0.15
             self.timer = timer; RunLoop.main.add(timer, forMode: .common)
         }
         configureFocusObserver()
         if preferences.dismissMode == .escape, escapeTap == nil, AXIsProcessTrusted() { configureEscape() }
-        requestPointerTick()
+        if hasRevealed || hoverIntent.isWaiting { requestPointerTick() }
     }
 
     func pointerChanged(_ event: NSEvent) {
         guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil else { return }
         let point = NSEvent.mouseLocation
+        // Fast path: ignore mouse movement when idle and away from all visible indicators.
+        if event.type == .mouseMoved && !entries.contains(where: { $0.revealed }) && !hoverIntent.isWaiting {
+            hoverIntent.clearBlockedIfOutside(point)
+            guard preferences.openOnHover, pointerNearVisibleIndicator(point) else { return }
+        }
         switch event.type {
         case .leftMouseDown:
             draggedEntry = nil; dragEndedAt = nil
@@ -140,7 +150,7 @@ extension AppDelegate {
         guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil, cursorModeDismissesOnClick else { return [] }
         let active = activeEntries
         // Indicator clicks keep stacks stable while revealing or cycling another window.
-        if active.contains(where: { $0.tab.isVisible && !$0.tab.isExiting && $0.tab.frame.contains(point) }) { return [] }
+        if active.contains(where: { $0.tab.containsInteractivePoint(point) }) { return [] }
         return active.filter { entry in
             guard entry.revealed else { return false }
             if entry.isTransitioning && entry.revealTriggerFrame?.contains(point) == true { return false }
@@ -200,10 +210,34 @@ extension AppDelegate {
         }
     }
 
+    private func pointerNearVisibleIndicator(_ point: CGPoint) -> Bool {
+        for entry in entries where visibleIndicatorIDs.contains(ObjectIdentifier(entry)) && entry.tab.isVisible {
+            if entry.edge == .top {
+                let frame = entry.tab.frame
+                if frame.contains(point) || IndicatorButton.topHoverFrame(in: frame, thickness: preferences.indicatorWidth).contains(point) {
+                    return true
+                }
+            } else if entry.tab.frame.contains(point) {
+                return true
+            }
+        }
+        return false
+    }
+
     func requestPointerTick(after delay: Double = 0.02) {
-        guard !isSleeping, !isMissionControlActive, !entries.isEmpty, pointerWork == nil else { return }
-        let work = DispatchWorkItem { [weak self] in self?.pointerWork = nil; self?.tick() }
-        pointerWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        guard !isSleeping, !isMissionControlActive, !entries.isEmpty else { return }
+        let clamped = max(0.005, delay)
+        let deadline = ProcessInfo.processInfo.systemUptime + clamped
+        if pointerWork != nil, let existing = pointerWorkDeadline, existing <= deadline + 0.005 { return }
+        pointerWork?.cancel()
+        pointerWorkDeadline = deadline
+        let work = DispatchWorkItem { [weak self] in
+            self?.pointerWork = nil
+            self?.pointerWorkDeadline = nil
+            self?.tick()
+        }
+        pointerWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + clamped, execute: work)
     }
 
     func removeFocusObserver() {
@@ -252,7 +286,7 @@ extension AppDelegate {
                 let result = AXUIElementPerformAction(entry.element, kAXRaiseAction as CFString)
                 if result != .success, result != .invalidUIElement {
                     let message = "\(entry.appName) refused to stay above other windows. Use Escape or Hide to return it to the stash."
-                    if self.lastError != message { self.report(message) }
+                    if self.lastError != message { self.report(message, audible: false) }
                 }
             }
             if let target = self.pinnedFocusTarget {
@@ -269,20 +303,34 @@ extension AppDelegate {
 
     func checkMissionControl() {
         guard !isSleeping, !entries.isEmpty,
-              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return }
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary] else { return }
+        let ownerKey = kCGWindowOwnerName as NSString
+        let layerKey = kCGWindowLayer as NSString
+        let nameKey = kCGWindowName as NSString
         let active: Bool
         if #available(macOS 27, *) {
             // WindowManager draws both a shield and a Spaces bar. The bar can outlast the shield during exit.
-            let layers = Set(windows.compactMap { window in
-                guard window[kCGWindowOwnerName as String] as? String == "WindowManager" else { return nil as Int? }
-                return window[kCGWindowLayer as String] as? Int
-            })
-            active = layers.contains(14) && (isMissionControlActive || layers.contains(19))
-        } else {
-            active = windows.contains { window in
-                window[kCGWindowOwnerName as String] as? String == "Dock" &&
-                    window[kCGWindowLayer as String] as? Int == 18 && window[kCGWindowName as String] == nil
+            var has14 = false
+            var has19 = false
+            for window in windows {
+                guard (window[ownerKey] as? String) == "WindowManager",
+                      let layer = (window[layerKey] as? NSNumber)?.intValue else { continue }
+                if layer == 14 { has14 = true }
+                else if layer == 19 { has19 = true }
+                if has14 && (isMissionControlActive || has19) { break }
             }
+            active = has14 && (isMissionControlActive || has19)
+        } else {
+            var found = false
+            for window in windows {
+                if (window[ownerKey] as? String) == "Dock",
+                   (window[layerKey] as? NSNumber)?.intValue == 18,
+                   window[nameKey] == nil {
+                    found = true
+                    break
+                }
+            }
+            active = found
         }
         setMissionControlActive(active)
     }
@@ -305,7 +353,7 @@ extension AppDelegate {
             entry.previousFocus = nil
             entry.invalidWindowChecks = 0
             if entry.revealed || entry.isTransitioning {
-                perform { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
+                perform(audible: false) { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
             }
             entry.tab.orderOut(nil)
         }
@@ -335,7 +383,7 @@ extension AppDelegate {
             self.reconcileDisplays(restoreDisconnected: attempt == 2)
             // A missed sleep notification can leave a reveal in progress when the session resumes.
             for entry in self.activeEntries where entry.revealed || entry.isTransitioning {
-                self.perform { try self.hide(entry, animated: false, returnFocus: false, preserveStash: true) }
+                self.perform(audible: false) { try self.hide(entry, animated: false, returnFocus: false, preserveStash: true) }
             }
             self.reconcileStashes()
             self.updateActivity()

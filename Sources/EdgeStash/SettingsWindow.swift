@@ -9,6 +9,7 @@ private final class IndicatorPreview: NSView {
     var preferences = Preferences() { didSet { needsLayout = true; needsDisplay = true } }
     private let sample = IndicatorButton(title: "", target: nil, action: nil)
     private let sampleIcon = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
+    private lazy var sampleBrandColor: NSColor? = dominantAppIconColor(sampleIcon)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -26,7 +27,7 @@ private final class IndicatorPreview: NSView {
         sample.icon = sampleIcon; sample.showIcon = preferences.showAppIcon
         sample.iconOffset = preferences.appIconOffset; sample.iconSize = preferences.appIconSize; sample.usesGlass = preferences.glassIndicators
         sample.cornerRadius = preferences.indicatorCornerRadius
-        sample.tint = preferences.useAppBrandColor ? dominantAppIconColor(sampleIcon) ?? colorFromHex(preferences.indicatorColor) : colorFromHex(preferences.indicatorColor)
+        sample.tint = preferences.useAppBrandColor ? sampleBrandColor ?? colorFromHex(preferences.indicatorColor) : colorFromHex(preferences.indicatorColor)
         sample.needsLayout = true; sample.needsDisplay = true
     }
 

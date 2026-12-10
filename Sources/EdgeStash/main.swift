@@ -95,16 +95,23 @@ func displayID(_ screen: NSScreen) -> CGDirectDisplayID? {
 
 func windowServerWindows(for pid: pid_t? = nil, options: CGWindowListOption = .optionAll)
     -> [(id: CGWindowID, frame: CGRect, pid: pid_t)]? {
-    guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
-    return windows.compactMap { info in
-        guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+    guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [NSDictionary] else { return nil }
+    let ownerKey = kCGWindowOwnerPID as NSString
+    let layerKey = kCGWindowLayer as NSString
+    let numberKey = kCGWindowNumber as NSString
+    let boundsKey = kCGWindowBounds as NSString
+    var result: [(id: CGWindowID, frame: CGRect, pid: pid_t)] = []
+    result.reserveCapacity(pid == nil ? windows.count / 2 : 8)
+    for info in windows {
+        guard let owner = (info[ownerKey] as? NSNumber)?.int32Value,
               pid == nil || owner == pid,
-              (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-              let number = info[kCGWindowNumber as String] as? NSNumber,
-              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-              let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
-        return (number.uint32Value, frame, owner)
+              (info[layerKey] as? NSNumber)?.intValue == 0,
+              let number = info[numberKey] as? NSNumber,
+              let bounds = info[boundsKey] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds) else { continue }
+        result.append((number.uint32Value, frame, owner))
     }
+    return result
 }
 
 struct WindowFocus {
@@ -149,13 +156,15 @@ final class StashedWindow {
     var imageSlide: WindowImageSlide?
     var isTransitioning: Bool { animation != nil || imageSlide != nil }
     var isShowingWindowImage: Bool { MainActor.assumeIsolated { imageSlide?.panel != nil } }
+    var isHandingOff = false
     var holdsBackdropForCapture = false
     var revealed = false
     var pointerLeaveIntent = PointerLeaveIntent()
+    var autoHideRetryAfter = 0.0
     var previousFocus: WindowFocus?
     var invalidWindowChecks = 0
 
-    init(element: AXUIElement, recovery: Recovery, edge: Edge, screen: CGRect, tab: TabPanel, scope: StashScope) {
+    init(element: AXUIElement, recovery: Recovery, edge: Edge, screen: CGRect, tab: TabPanel, scope: StashScope, cachedBrandColor: NSColor?? = nil) {
         self.element = element; self.recovery = recovery; self.edge = edge; self.screen = screen; self.tab = tab
         self.scope = scope
         let screens = NSScreen.screens
@@ -163,10 +172,14 @@ final class StashedWindow {
         display = screens.first { flip($0.frame, primaryHeight: primaryHeight) == screen }.flatMap(displayID)
         geometry = WindowGeometry(original: recovery.original)
         let app = NSRunningApplication(processIdentifier: recovery.pid)
-        brandColor = dominantAppIconColor(app?.icon)
+        brandColor = cachedBrandColor ?? dominantAppIconColor(app?.icon)
         appID = app?.bundleIdentifier ?? app?.executableURL?.path ?? String(recovery.pid)
         appName = app?.localizedName ?? "Application"
     }
+}
+
+private final class IndicatorMenu: NSMenu {
+    weak var leader: StashedWindow?
 }
 
 private struct IndicatorLane: Hashable {
@@ -191,6 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hotKeyHandler: EventHandlerRef?
     var lastFrontmost: NSRunningApplication?
     var lastError: String?
+    var lastBeepAt = -Double.infinity
+    var playErrorBeep: () -> Void = { NSSound.beep() }
     var journalReadable = true
     var menuTarget: AXUIElement?
     var preferences = Preferences()
@@ -207,10 +222,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastLayoutMembers: Set<ObjectIdentifier> = []
     var lastLayoutWorkAreas: [CGRect] = []
     var nextWorkAreaCheck = 0.0
+    var nextDockCheck = 0.0
     var dockFrames: [CGRect] = []
     var probesDock = false
     var hoverIntent = HoverIntent<ObjectIdentifier>()
     var pointerWork: DispatchWorkItem?
+    var pointerWorkDeadline: Double?
+    var brandColorCache: [String: NSColor?] = [:]
     var raiseWork: DispatchWorkItem?
     var wakeRecoveryWork: DispatchWorkItem?
     var displayRecoveryWork: DispatchWorkItem?
@@ -232,7 +250,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("EdgeStash/recovery.json")
     var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
-    var screens: [CGRect] { NSScreen.screens.map { flip($0.frame, primaryHeight: primaryHeight) } }
+    var screens: [CGRect] {
+        let list = NSScreen.screens
+        let height = list.first?.frame.height ?? 0
+        return list.map { flip($0.frame, primaryHeight: height) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -280,6 +302,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspace.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(workspaceAppTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(workspaceAppHidden(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
         if AXIsProcessTrusted() { recoverWindows() }
         hasFinishedLaunching = true
         if CommandLine.arguments.contains("--settings")
@@ -291,15 +315,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func frontmostChanged(_ notification: Notification) {
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            app.processIdentifier != ProcessInfo.processInfo.processIdentifier { lastFrontmost = app }
+        if !entries.isEmpty { checkMissionControl() }
         if preferences.dismissMode == .escape, escapeTap == nil, AXIsProcessTrusted() { configureEscape() }
         configureFocusObserver()
         schedulePinRaise()
         updateFocusBackdrops()
     }
 
+    @objc private func workspaceAppTerminated(_ notification: Notification) {
+        guard !entries.isEmpty,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let pid = app.processIdentifier
+        let matching = entries.filter { $0.recovery.pid == pid }
+        for entry in matching { perform(audible: false) { try forget(entry) } }
+    }
+
+    @objc private func workspaceAppHidden(_ notification: Notification) {
+        guard !isSleeping, !entries.isEmpty,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let pid = app.processIdentifier
+        for entry in activeEntries where entry.recovery.pid == pid && (entry.revealed || entry.isTransitioning) {
+            perform(audible: false) { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        if let indicatorMenu = menu as? IndicatorMenu, let leader = indicatorMenu.leader {
+            rebuildIndicatorMenu(indicatorMenu, for: leader)
+            return
+        }
         menuTarget = try? focusedWindow()
         rebuildMenu(menu)
+    }
+
+    private func rebuildIndicatorMenu(_ menu: NSMenu, for leader: StashedWindow) {
+        menu.removeAllItems()
+        let members = stack(for: leader)
+        for member in members {
+            let liveTitle = (attribute(member.element, kAXTitleAttribute) as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let title = liveTitle ?? (member.recovery.title.isEmpty ? member.appName : member.recovery.title)
+            let item = NSMenuItem(title: "Reveal \(title)", action: #selector(revealMenuEntry(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = member; menu.addItem(item)
+            let restore = NSMenuItem(title: "Unstash \(title)", action: #selector(restoreMenuEntry(_:)), keyEquivalent: "")
+            restore.target = self; restore.representedObject = member; menu.addItem(restore)
+        }
     }
 
     func rebuildMenu(_ menu: NSMenu) {
@@ -396,7 +455,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tab.contentView = button
         let scope = entries.first(where: { $0.screen == screen && $0.scope.isActive })?.scope
             ?? StashScope(screen: flip(screen, primaryHeight: primaryHeight))
-        let entry = StashedWindow(element: window, recovery: record, edge: edge, screen: screen, tab: tab, scope: scope)
+        let appKey = app.bundleIdentifier ?? app.executableURL?.path ?? String(pid)
+        let cachedColor: NSColor?
+        if let existing = brandColorCache[appKey] {
+            cachedColor = existing
+        } else {
+            let computed = dominantAppIconColor(app.icon)
+            brandColorCache[appKey] = computed
+            cachedColor = computed
+        }
+        let entry = StashedWindow(element: window, recovery: record, edge: edge, screen: screen, tab: tab, scope: scope, cachedBrandColor: .some(cachedColor))
         if let matches = windowServerWindows(for: pid)?.filter({ framesMatch($0.frame, original, tolerance: 3) }),
            matches.count == 1 {
             entry.windowNumber = matches[0].id
@@ -439,11 +507,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refreshWorkAreas() -> Bool {
         let needsDock = activeEntries.contains { $0.edge == .bottom }
         let uptime = ProcessInfo.processInfo.systemUptime
-        guard uptime >= nextWorkAreaCheck || needsDock != probesDock else { return false }
+        let dockStateChanged = needsDock != probesDock
+        guard uptime >= nextWorkAreaCheck || dockStateChanged else { return false }
         nextWorkAreaCheck = uptime + 0.5; probesDock = needsDock
         let workAreas = NSScreen.screens.map(\.visibleFrame)
-        let frames = needsDock ? (dockItemFrames() ?? dockFrames) : []
-        let changed = workAreas != lastLayoutWorkAreas || frames != dockFrames
+        let workAreasChanged = workAreas != lastLayoutWorkAreas
+        let frames: [CGRect]
+        if !needsDock {
+            frames = []
+        } else if dockStateChanged || workAreasChanged || uptime >= nextDockCheck {
+            nextDockCheck = uptime + 2.0
+            frames = dockItemFrames() ?? dockFrames
+        } else {
+            frames = dockFrames
+        }
+        let changed = workAreasChanged || frames != dockFrames
         lastLayoutWorkAreas = workAreas; dockFrames = frames
         return changed
     }
@@ -567,19 +645,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let wasTransitioning = entry.isTransitioning
         let wasVisible = entry.revealed && (entry.imageSlide == nil || entry.isShowingWindowImage)
         entry.animation?.invalidate(); entry.animation = nil
+        entry.isHandingOff = false
         MainActor.assumeIsolated { entry.imageSlide?.cancel(); entry.imageSlide = nil }
         let shouldReturnFocus = returnFocus && entry.revealed && entry.previousFocus != nil
             && (outsideClickClosing === entry || stashHasFocus(entry))
-        if !wasTransitioning && !preserveStash { guard try observeUserGeometry(entry, confirmMove: true) else { return } }
-        entry.revealed = false; entry.pointerLeaveIntent = PointerLeaveIntent(); entry.pendingMoveSince = nil
+        let appOrWindowAlreadyHidden = NSRunningApplication(processIdentifier: entry.recovery.pid)?.isHidden == true
+            || attribute(entry.element, kAXMinimizedAttribute) as? Bool == true
+        if !appOrWindowAlreadyHidden && !wasTransitioning && !preserveStash { guard try observeUserGeometry(entry, confirmMove: true) else { return } }
+        entry.revealed = false; entry.pointerLeaveIntent = PointerLeaveIntent(); entry.autoHideRetryAfter = 0; entry.pendingMoveSince = nil
         entry.indicatorEntrancePending = true
         if let trigger = indicatorTriggerFrame(for: entry), trigger.contains(NSEvent.mouseLocation) {
             hoverIntent.cancel(blocking: trigger.insetBy(dx: -2, dy: -2))
         }
         entry.revealTriggerFrame = nil
         entry.monitorGeometryAfter = .distantFuture
-        if NSRunningApplication(processIdentifier: entry.recovery.pid)?.isHidden == true
-            || attribute(entry.element, kAXMinimizedAttribute) as? Bool == true {
+        if appOrWindowAlreadyHidden {
             finishHiding(entry, returnFocus: shouldReturnFocus)
             layoutTabs()
             return
@@ -611,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 self.finishHiding(entry, returnFocus: false)
                 let message = "Could not hide \(entry.appName): \(error.localizedDescription)"
-                if self.lastError != message { self.report(message) }
+                if self.lastError != message { self.report(message, audible: false) }
             }
             self.layoutTabs()
         }
@@ -710,7 +790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             entry.previousFocus = nil
             throw error
         }
-        entry.revealed = true; entry.pointerLeaveIntent = PointerLeaveIntent()
+        entry.revealed = true; entry.pointerLeaveIntent = PointerLeaveIntent(); entry.autoHideRetryAfter = 0
         entry.revealTriggerFrame = indicatorTriggerFrame(for: entry)
         entry.pendingMoveSince = nil; entry.monitorGeometryAfter = .distantFuture
         hoverIntent.cancel(blocking: entry.revealTriggerFrame)
@@ -763,6 +843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func forget(_ entry: StashedWindow) throws {
         try saveJournal(excluding: entry)
         entry.animation?.invalidate(); entry.animation = nil
+        entry.isHandingOff = false
         MainActor.assumeIsolated { entry.imageSlide?.cancel(); entry.imageSlide = nil }
         finishHiding(entry, returnFocus: false)
         entry.tab.close()
@@ -778,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func restore(_ entry: StashedWindow, preserveStash: Bool = false) throws {
         let wasAnimating = entry.isTransitioning
         entry.animation?.invalidate(); entry.animation = nil
+        entry.isHandingOff = false
         MainActor.assumeIsolated { entry.imageSlide?.cancel(); entry.imageSlide = nil }
         if outsideClickClosing === entry {
             outsideClickClosing = nil
@@ -870,11 +952,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     entry.screen = frame
                     entry.scope.marker.setFrameOrigin(CGPoint(x: display.frame.midX, y: display.frame.midY))
                     if entry.revealed || entry.isTransitioning {
-                        perform { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
+                        perform(audible: false) { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
                     }
                 }
             } else if restoreDisconnected {
-                perform { try restore(entry, preserveStash: true) }
+                perform(audible: false) { try restore(entry, preserveStash: true) }
             }
         }
         layoutTabs()
@@ -982,43 +1064,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if (entry.tab.contentView as? IndicatorButton)?.isDragging != true {
                 if !motionEnabled { entry.tab.cancelSlide() }
-                entry.tab.place(at: cocoaFrame)
+                let shouldAnimateRelocate = motionEnabled && entry.tab.isVisible
+                entry.tab.place(at: cocoaFrame, animated: shouldAnimateRelocate, duration: min(preferences.animationDuration, 0.2))
             }
             if let button = entry.tab.contentView as? IndicatorButton {
-                button.moveModifiers = indicatorDragFlags
-                button.count = group.count; button.edge = entry.edge
-                button.thickness = preferences.indicatorWidth; button.showIcon = preferences.showAppIcon
-                button.iconOffset = preferences.appIconOffset; button.iconSize = preferences.appIconSize; button.usesGlass = preferences.glassIndicators
-                button.cornerRadius = preferences.indicatorCornerRadius
-                button.tint = preferences.appColors[entry.appID].map(colorFromHex)
+                let newTint = preferences.appColors[entry.appID].map(colorFromHex)
                     ?? (preferences.useAppBrandColor ? entry.brandColor : nil) ?? colorFromHex(preferences.indicatorColor)
-                button.needsLayout = true; button.needsDisplay = true
-                let menu = NSMenu()
-                for member in group {
-                    let item = NSMenuItem(title: "Reveal \(member.recovery.title.isEmpty ? member.appName : member.recovery.title)", action: #selector(revealMenuEntry(_:)), keyEquivalent: "")
-                    item.target = self; item.representedObject = member; menu.addItem(item)
-                    let restore = NSMenuItem(title: "Unstash \(member.recovery.title.isEmpty ? member.appName : member.recovery.title)", action: #selector(restoreMenuEntry(_:)), keyEquivalent: "")
-                    restore.target = self; restore.representedObject = member; menu.addItem(restore)
+                let appearanceChanged = button.count != group.count
+                    || button.edge != entry.edge
+                    || button.thickness != preferences.indicatorWidth
+                    || button.showIcon != preferences.showAppIcon
+                    || button.iconOffset != preferences.appIconOffset
+                    || button.iconSize != preferences.appIconSize
+                    || button.usesGlass != preferences.glassIndicators
+                    || button.cornerRadius != preferences.indicatorCornerRadius
+                    || button.tint != newTint
+                button.moveModifiers = indicatorDragFlags
+                if appearanceChanged {
+                    button.count = group.count; button.edge = entry.edge
+                    button.thickness = preferences.indicatorWidth; button.showIcon = preferences.showAppIcon
+                    button.iconOffset = preferences.appIconOffset; button.iconSize = preferences.appIconSize; button.usesGlass = preferences.glassIndicators
+                    button.cornerRadius = preferences.indicatorCornerRadius
+                    button.tint = newTint
+                    button.needsLayout = true; button.needsDisplay = true
                 }
-                button.menu = menu
-                button.onMoveStarted = { [weak self, weak entry] in
-                    if let self, let entry {
-                        self.hoverIntent.cancel(blocking: entry.noteFrame ?? entry.tab.frame)
-                        entry.tab.cancelSlide()
-                        entry.tab.orderFrontRegardless()
+                if let existingMenu = button.menu as? IndicatorMenu {
+                    existingMenu.leader = entry
+                } else {
+                    let menu = IndicatorMenu()
+                    menu.leader = entry
+                    menu.delegate = self
+                    button.menu = menu
+                }
+                if button.onMoveStarted == nil {
+                    button.onMoveStarted = { [weak self, weak entry] in
+                        if let self, let entry {
+                            self.hoverIntent.cancel(blocking: entry.noteFrame ?? entry.tab.frame)
+                            entry.tab.cancelSlide()
+                            entry.tab.orderFrontRegardless()
+                        }
                     }
-                }
-                button.onDragChanged = { [weak self, weak entry] point in
-                    if let self, let entry { self.dragIndicator(entry, center: point, finished: false) }
-                }
-                button.onDragEnded = { [weak self, weak entry] point in
-                    if let self, let entry { self.dragIndicator(entry, center: point, finished: true) }
+                    button.onDragChanged = { [weak self, weak entry] point in
+                        if let self, let entry { self.dragIndicator(entry, center: point, finished: false) }
+                    }
+                    button.onDragEnded = { [weak self, weak entry] point in
+                        if let self, let entry { self.dragIndicator(entry, center: point, finished: true) }
+                    }
                 }
                 let label = group.count == 1 ? entry.appName : "\(entry.appName), \(group.count) stashed windows"
                 let action = group.count == 1 ? "Click to reveal." : "Click to reveal or cycle."
-                button.toolTip = "\(label)\n\(action) Right-click for window actions."
-                button.setAccessibilityLabel(label)
-                button.setAccessibilityHelp(action)
+                let tooltip = "\(label)\n\(action) Right-click for window actions."
+                if button.toolTip != tooltip {
+                    button.toolTip = tooltip
+                    button.setAccessibilityLabel(label)
+                    button.setAccessibilityHelp(action)
+                }
             }
             if visibleIndicatorIDs.contains(ObjectIdentifier(entry)) {
                 let animate = group.contains(where: { $0.indicatorEntrancePending }) && preferences.animate
@@ -1039,10 +1139,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func dragIndicator(_ entry: StashedWindow, center: CGPoint, finished: Bool) {
         hoverIntent.cancel(blocking: entry.tab.frame)
         let point = flip(CGRect(origin: center, size: .zero), primaryHeight: primaryHeight).origin
-        guard finished else { return }
         let screen = indicatorScreen(for: entry)
         let vertical = entry.edge == .left || entry.edge == .right
         let peers = indicatorGroups().map { $0[0] }.filter { $0.edge == entry.edge && $0.screen == entry.screen }
+        if !finished {
+            var preview = flip(entry.tab.frame, primaryHeight: primaryHeight)
+            if preferences.fullEdgeIndicators {
+                if vertical {
+                    preview.origin.y = min(max(point.y - preview.height / 2, screen.minY), max(screen.minY, screen.maxY - preview.height))
+                } else {
+                    preview.origin.x = min(max(point.x - preview.width / 2, screen.minX), max(screen.minX, screen.maxX - preview.width))
+                }
+            } else {
+                let neighbors = peers.filter { $0 !== entry }.compactMap { $0.noteFrame }.map { flip($0, primaryHeight: primaryHeight) }
+                let length = vertical ? preview.height : preview.width
+                let anchor = entry.edge.magneticAnchor(point: point, screen: screen, length: length, neighbors: neighbors)
+                if vertical {
+                    let y = screen.minY + CGFloat(anchor) * screen.height - preview.height / 2
+                    preview.origin.y = min(max(y, screen.minY), max(screen.minY, screen.maxY - preview.height))
+                } else {
+                    let x = screen.minX + CGFloat(anchor) * screen.width - preview.width / 2
+                    preview.origin.x = min(max(x, screen.minX), max(screen.minX, screen.maxX - preview.width))
+                }
+            }
+            preview = entry.edge.avoidingObstruction(preview, screen: entry.screen, obstruction: indicatorObstruction(for: entry))
+            entry.tab.setFrameOrigin(flip(preview, primaryHeight: primaryHeight).origin)
+            return
+        }
         var value = preferences
         if preferences.fullEdgeIndicators {
             var ordered = peers.sorted {
@@ -1077,7 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !isSleeping, wakeRecoveryWork == nil else { return }
         checkMissionControl()
         for entry in entries where entry.revealed || entry.isTransitioning {
-            perform { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
+            perform(audible: false) { try hide(entry, animated: false, returnFocus: false, preserveStash: true) }
         }
         layoutTabs()
         // Mission Control updates membership asynchronously; repair indicators again after it settles.
@@ -1093,16 +1216,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func reconcileStashes() {
-        guard AXIsProcessTrusted(), !screens.isEmpty else { return }
+        let currentScreens = screens
+        guard AXIsProcessTrusted(), !currentScreens.isEmpty else { return }
         let apps = Dictionary(grouping: entries, by: { $0.recovery.pid })
         for (pid, members) in apps {
             let app = NSRunningApplication(processIdentifier: pid)
             for entry in members {
                 if processHasExited(entry.recovery, application: app) {
-                    perform { try forget(entry) }
+                    perform(audible: false) { try forget(entry) }
                     continue
                 }
-                guard entry.scope.isActive, !entry.isTransitioning, screens.contains(entry.screen), app?.isHidden != true else { continue }
+                guard entry.scope.isActive, !entry.isTransitioning, currentScreens.contains(entry.screen), app?.isHidden != true else { continue }
+                AXUIElementSetMessagingTimeout(entry.element, 0.15)
                 var role: CFTypeRef?
                 let status = AXUIElementCopyAttributeValue(entry.element, kAXRoleAttribute as CFString, &role)
                 if status == .invalidUIElement {
@@ -1132,7 +1257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             continue
                         }
                     }
-                    perform { try forget(entry) }
+                    perform(audible: false) { try forget(entry) }
                 } else {
                     entry.invalidWindowChecks = 0
                     if status == .success && !entry.revealed && !entry.isTransitioning {
@@ -1146,9 +1271,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func tick() {
         guard !isSleeping, !isMissionControlActive, wakeRecoveryWork == nil, displayRecoveryWork == nil, !entries.isEmpty else { return }
+        checkMissionControl()
+        guard !isMissionControlActive else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         if uptime >= nextMaintenance {
-            nextMaintenance = uptime + 2
+            nextMaintenance = uptime + 4
             reconcileStashes()
             updateFocusBackdrops()
         }
@@ -1164,7 +1291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for entry in active where entry.revealed && !entry.isTransitioning {
                 do { _ = try observeUserGeometry(entry) }
                 catch {
-                    if let message = (error as? CocoaError)?.localizedDescription, lastError != message { report(message) }
+                    if let message = (error as? CocoaError)?.localizedDescription, lastError != message { report(message, audible: false) }
                 }
             }
         }
@@ -1187,24 +1314,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stationaryDelay: preferences.waitForStationaryHover ? preferences.stationaryRevealMilliseconds / 1000 : nil),
             let leader = active.first(where: { ObjectIdentifier($0) == identifier }) {
             let selected = stack(for: leader).first(where: { $0 === lastRevealed }) ?? leader
-            perform { try reveal(selected) }
+            perform(audible: false) { try reveal(selected) }
             return
         }
-        if hoverIntent.isWaiting { requestPointerTick() }
+        if hoverIntent.isWaiting,
+           let remaining = hoverIntent.remainingDelay(now: uptime, delay: preferences.showDelay,
+                stationaryDelay: preferences.waitForStationaryHover ? preferences.stationaryRevealMilliseconds / 1000 : nil) {
+            requestPointerTick(after: remaining)
+        }
         guard preferences.dismissMode == .pointerLeaves else { return }
-        let indicators = active.filter { $0.tab.isVisible && !$0.tab.isExiting }.compactMap { indicatorTriggerFrame(for: $0) }
-            + active.filter { $0.revealed }.compactMap { $0.revealTriggerFrame }
+        let indicators = active.filter { $0.tab.isVisible && !$0.tab.isExiting }.flatMap {
+            $0.edge == .top ? [indicatorTriggerFrame(for: $0)].compactMap { $0 } : $0.tab.interactiveScreenFrames()
+        } + active.filter { $0.revealed }.compactMap { $0.revealTriggerFrame }
         for entry in active where entries.contains(where: { $0 === entry }) && entry.revealed {
             let window = flip(entry.geometry.displayedFrame, primaryHeight: primaryHeight).insetBy(dx: -12, dy: -12)
             if mouseDown || transitioning || entry.pendingMoveSince != nil
                 || stashKeepsOpen(pointer: point, window: window, trigger: entry.revealTriggerFrame, indicators: indicators) {
                 entry.pointerLeaveIntent = PointerLeaveIntent()
+                entry.autoHideRetryAfter = 0
                 continue
             }
             let remaining = entry.pointerLeaveIntent.remainingDelay(pointer: point, now: uptime, hideDelay: preferences.hideDelay,
                                                                     stationaryDelay: preferences.waitForStationaryCursor ? preferences.stationaryHideMilliseconds / 1000 : nil)
-            if remaining == 0 { perform { try hide(entry) } }
-            else { requestPointerTick(after: min(remaining, 0.02)) }
+            if remaining == 0 {
+                guard uptime >= entry.autoHideRetryAfter else { continue }
+                do { try hide(entry) } catch {
+                    entry.autoHideRetryAfter = uptime + 2.0
+                    report(error.localizedDescription, audible: false)
+                }
+            } else { requestPointerTick(after: remaining) }
         }
     }
 
@@ -1306,7 +1444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let point = event.location
         if destination <= 0 && pinned.geometry.displayedFrame.contains(point) { return false }
         let cocoaPoint = CGPoint(x: point.x, y: primaryHeight - point.y)
-        if activeEntries.contains(where: { $0.tab.isVisible && $0.tab.frame.contains(cocoaPoint) }) { return false }
+        if activeEntries.contains(where: { $0.tab.containsInteractivePoint(cocoaPoint) }) { return false }
         // Keep menu bar, Dock and system recovery controls available.
         guard NSScreen.screens.contains(where: { flip($0.visibleFrame, primaryHeight: primaryHeight).contains(point) }) else { return false }
         if let bundle = NSRunningApplication(processIdentifier: destination)?.bundleIdentifier,
@@ -1359,10 +1497,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !remaining.isEmpty { report("Some recovery windows could not be matched. Unminimize them from the Dock or use their app's Window menu; original positions remain in the recovery file.") }
     }
 
-    func perform(_ operation: () throws -> Void) {
-        do { try operation() } catch { report(error.localizedDescription) }
+    func perform(audible: Bool = true, _ operation: () throws -> Void) {
+        do { try operation() } catch { report(error.localizedDescription, audible: audible) }
     }
-    func report(_ text: String) { lastError = text; if hasFinishedLaunching { NSSound.beep() } }
+    func report(_ text: String, audible: Bool = true) {
+        lastError = text
+        guard audible, hasFinishedLaunching else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastBeepAt >= 0.75 else { return }
+        lastBeepAt = now
+        playErrorBeep()
+    }
 
     func registerShortcuts() {
         for hotKey in hotKeys { UnregisterEventHotKey(hotKey) }

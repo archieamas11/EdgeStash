@@ -28,7 +28,29 @@ cp "$ICON_BUILD_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$BIN_DIR/EdgeStash" "$APP_DIR/Contents/MacOS/EdgeStash.next"
 chmod 755 "$APP_DIR/Contents/MacOS/EdgeStash.next"
 mv -f "$APP_DIR/Contents/MacOS/EdgeStash.next" "$APP_DIR/Contents/MacOS/EdgeStash"
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+
+VERSION_FILE="$PWD/VERSION"
+if [ -f "$VERSION_FILE" ]; then
+  SHORT_VERSION="$(sed -n '1p' "$VERSION_FILE")"
+  BUILD_VERSION="$(sed -n '2p' "$VERSION_FILE")"
+else
+  SHORT_VERSION="1.21"
+  BUILD_VERSION="22"
+fi
+if [ "${EDGESTASH_SKIP_VERSION_BUMP:-0}" != "1" ]; then
+  SHORT_PREFIX="${SHORT_VERSION%.*}"
+  SHORT_LAST="${SHORT_VERSION##*.}"
+  if [ "$SHORT_PREFIX" != "$SHORT_VERSION" ]; then
+    SHORT_VERSION="${SHORT_PREFIX}.$((SHORT_LAST + 1))"
+  else
+    SHORT_VERSION="$((SHORT_VERSION + 1))"
+  fi
+  BUILD_VERSION="$((BUILD_VERSION + 1))"
+  printf '%s\n%s\n' "$SHORT_VERSION" "$BUILD_VERSION" > "$VERSION_FILE.next"
+  mv -f "$VERSION_FILE.next" "$VERSION_FILE"
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -37,8 +59,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>EdgeStash</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-<key>CFBundleShortVersionString</key><string>1.21</string>
-<key>CFBundleVersion</key><string>22</string>
+<key>CFBundleShortVersionString</key><string>${SHORT_VERSION}</string>
+<key>CFBundleVersion</key><string>${BUILD_VERSION}</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
@@ -46,4 +68,4 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 codesign --force --sign - "$APP_DIR"
 codesign --verify --strict "$APP_DIR"
-printf 'Built %s\n' "$APP_DIR"
+printf 'Built %s (Version %s, build %s)\n' "$APP_DIR" "$SHORT_VERSION" "$BUILD_VERSION"

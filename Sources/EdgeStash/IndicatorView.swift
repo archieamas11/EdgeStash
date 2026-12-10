@@ -1,20 +1,61 @@
 import AppKit
+import QuartzCore
 import EdgeStashCore
 
-final class TabPanel: NSPanel {
-    private static let horizontalLevel = NSWindow.Level(rawValue:
-        Int(min(CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.dockWindow))) - 1)
+private final class HitProxyView: NSView {
+    weak var button: IndicatorButton?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func menu(for event: NSEvent) -> NSMenu? { button?.menu }
+    override func mouseDown(with event: NSEvent) { button?.handleMouseDown(with: event, from: self) }
+}
 
-    private var slideTimer: Timer?
-    private var slideTarget: CGRect?
-    var isSliding: Bool { slideTimer != nil }
-    var isExiting: Bool { ignoresMouseEvents && isSliding }
+private final class HitTargetPanel: NSPanel {
+    let proxy = HitProxyView()
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    init() {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = TabPanel.indicatorLevel
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = false
+        hidesOnDeactivate = false
+        isExcludedFromWindowsMenu = true
+        isReleasedWhenClosed = false
+        collectionBehavior = [.transient, .ignoresCycle]
+        contentView = proxy
+    }
+    required init?(coder: NSCoder) { nil }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+final class TabPanel: NSPanel {
+    static let indicatorLevel = NSWindow.Level(rawValue:
+        Int(min(CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.dockWindow))) - 1)
+
+    private var slideTimer: Timer?
+    private var slideDisplayLink: AnyObject?
+    private var slideOrigin: CGRect = .zero
+    private var slideTarget: CGRect?
+    private var slideStarted: Double = 0
+    private var slideDuration: Double = 0
+    private var slideEaseInOut = false
+    private var isExitingState = false
+    private var barHitPanel: HitTargetPanel?
+    private var iconHitPanel: HitTargetPanel?
+    var isSliding: Bool { slideTimer != nil || slideDisplayLink != nil }
+    var isExiting: Bool { isExitingState && isSliding }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override var contentView: NSView? {
+        didSet { syncHitPanels() }
+    }
+
     override init(contentRect: NSRect, styleMask: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
         super.init(contentRect: contentRect, styleMask: styleMask, backing: backing, defer: flag)
-        level = .popUpMenu
+        level = Self.indicatorLevel
         collectionBehavior = [.transient, .ignoresCycle]
         hasShadow = true
     }
@@ -22,17 +63,110 @@ final class TabPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     func setIndicatorEdge(_ edge: Edge) {
-        let indicatorLevel: NSWindow.Level = edge == .top || edge == .bottom ? Self.horizontalLevel : .popUpMenu
-        if level != indicatorLevel { level = indicatorLevel }
+        if level != Self.indicatorLevel { level = Self.indicatorLevel }
+        syncHitPanels()
+    }
+
+    func ownsWindowNumber(_ number: Int) -> Bool {
+        if number == windowNumber { return true }
+        return [barHitPanel, iconHitPanel].contains { panel in
+            guard let panel, panel.isVisible else { return false }
+            return panel.windowNumber == number
+        }
+    }
+
+    func interactiveScreenFrames() -> [CGRect] {
+        guard let button = contentView as? IndicatorButton else { return [frame] }
+        return button.interactiveRects.map { convertToScreen(button.convert($0, to: nil)) }
+    }
+
+    func containsInteractivePoint(_ point: CGPoint) -> Bool {
+        isVisible && !isExiting && interactiveScreenFrames().contains { $0.contains(point) }
+    }
+
+    func syncHitPanels() {
+        guard let button = contentView as? IndicatorButton else {
+            detachHitPanels()
+            return
+        }
+        // Keep the backing panel click-through so transparent padding around thin bars never swallows clicks.
+        if !ignoresMouseEvents { ignoresMouseEvents = true }
+        guard isVisible, !isExitingState else {
+            detachHitPanels()
+            return
+        }
+        syncHitPanel(&barHitPanel, localRect: button.barHitFrame, button: button)
+        syncHitPanel(&iconHitPanel, localRect: button.iconHitFrame, button: button)
+    }
+
+    private func syncHitPanel(_ slot: inout HitTargetPanel?, localRect: CGRect, button: IndicatorButton) {
+        let screenRect = localRect.isEmpty ? .zero : convertToScreen(button.convert(localRect, to: nil))
+        guard !screenRect.isEmpty else {
+            if let panel = slot {
+                if panel.parent === self { removeChildWindow(panel) }
+                if panel.isVisible { panel.orderOut(nil) }
+            }
+            return
+        }
+        let panel = slot ?? HitTargetPanel()
+        slot = panel
+        panel.proxy.button = button
+        if panel.proxy.toolTip != button.toolTip { panel.proxy.toolTip = button.toolTip }
+        if panel.level != level { panel.level = level }
+        if panel.frame != screenRect { panel.setFrame(screenRect, display: false) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        if panel.parent !== self { addChildWindow(panel, ordered: .above) }
+    }
+
+    private func detachHitPanels() {
+        for panel in [barHitPanel, iconHitPanel] {
+            guard let panel else { continue }
+            if panel.parent === self { removeChildWindow(panel) }
+            if panel.isVisible { panel.orderOut(nil) }
+        }
+    }
+
+    private func closeHitPanels() {
+        detachHitPanels()
+        barHitPanel?.close(); barHitPanel = nil
+        iconHitPanel?.close(); iconHitPanel = nil
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        super.setFrame(frameRect, display: flag)
+        syncHitPanels()
+    }
+
+    override func setFrameOrigin(_ point: NSPoint) {
+        super.setFrameOrigin(point)
+        syncHitPanels()
+    }
+
+    override func orderFrontRegardless() {
+        super.orderFrontRegardless()
+        syncHitPanels()
     }
 
     func cancelSlide() {
-        slideTimer?.invalidate(); slideTimer = nil; slideTarget = nil
-        ignoresMouseEvents = false
+        slideTimer?.invalidate(); slideTimer = nil
+        if #available(macOS 14.0, *), let link = slideDisplayLink as? CADisplayLink {
+            link.invalidate()
+        }
+        slideDisplayLink = nil
+        slideTarget = nil
+        slideEaseInOut = false
+        isExitingState = false
+        if !(contentView is IndicatorButton) { ignoresMouseEvents = false }
+        syncHitPanels()
     }
 
-    func place(at target: CGRect) {
+    func place(at target: CGRect, animated: Bool = false, duration: Double = 0) {
         if isSliding, slideTarget == target { return }
+        if animated, duration > 0, isVisible, !isExiting, frame != target {
+            cancelSlide()
+            startSlide(from: frame, to: target, duration: duration, easeInOut: false)
+            return
+        }
         cancelSlide()
         if frame != target { setFrame(target, display: true) }
     }
@@ -41,34 +175,80 @@ final class TabPanel: NSPanel {
         cancelSlide()
         guard let origin, duration > 0 else { place(at: target); orderFrontRegardless(); return }
         setFrame(origin, display: true); orderFrontRegardless()
-        startSlide(from: origin, to: target, duration: duration)
+        startSlide(from: origin, to: target, duration: duration, easeInOut: false)
     }
 
     func slideOut(to target: CGRect, duration: Double) {
         guard isVisible else { return }
         cancelSlide()
-        ignoresMouseEvents = true
-        startSlide(from: frame, to: target, duration: duration)
+        isExitingState = true
+        if !(contentView is IndicatorButton) { ignoresMouseEvents = true }
+        syncHitPanels()
+        startSlide(from: frame, to: target, duration: duration, easeInOut: true)
     }
 
-    private func startSlide(from origin: CGRect, to target: CGRect, duration: Double) {
+    private func startSlide(from origin: CGRect, to target: CGRect, duration: Double, easeInOut: Bool) {
+        slideOrigin = origin
         slideTarget = target
-        let started = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let progress = min(1, (ProcessInfo.processInfo.systemUptime - started) / duration)
-            let next = slideFrame(from: origin, to: target, progress: progress)
-            self.setFrameOrigin(next.origin)
-            if progress >= 1 {
-                if self.isExiting { self.orderOut(nil) }
-                else { self.cancelSlide() }
+        slideStarted = ProcessInfo.processInfo.systemUptime
+        slideDuration = max(0.01, duration)
+        slideEaseInOut = easeInOut
+        if #available(macOS 14.0, *),
+           let screen = self.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(target) || $0.frame.intersects(origin) })
+            ?? NSScreen.main ?? NSScreen.screens.first {
+            let link = screen.displayLink(target: self, selector: #selector(stepSlide))
+            link.add(to: .main, forMode: .common)
+            slideDisplayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.stepSlide()
             }
+            slideTimer = timer; RunLoop.main.add(timer, forMode: .common)
         }
-        slideTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
 
-    override func orderOut(_ sender: Any?) { cancelSlide(); super.orderOut(sender) }
-    override func close() { cancelSlide(); super.close() }
+    @objc private func stepSlide() {
+        guard let target = slideTarget else { cancelSlide(); return }
+        let progress = min(1, (ProcessInfo.processInfo.systemUptime - slideStarted) / slideDuration)
+        let eased: Double
+        if slideEaseInOut {
+            // Smooth ease-in-out for exiting indicators so they tuck away cleanly.
+            eased = progress < 0.5
+                ? 4 * progress * progress * progress
+                : 1 - pow(-2 * progress + 2, 3) / 2
+        } else {
+            // Crisp quartic ease-out for entering and slot-repositioning slides.
+            eased = 1 - pow(1 - progress, 4)
+        }
+        let next = CGRect(
+            x: slideOrigin.minX + (target.minX - slideOrigin.minX) * eased,
+            y: slideOrigin.minY + (target.minY - slideOrigin.minY) * eased,
+            width: slideOrigin.width + (target.width - slideOrigin.width) * eased,
+            height: slideOrigin.height + (target.height - slideOrigin.height) * eased
+        )
+        if next.size == frame.size {
+            setFrameOrigin(next.origin)
+        } else {
+            setFrame(next, display: true)
+        }
+        if progress >= 1 {
+            if isExiting { orderOut(nil) }
+            else { cancelSlide() }
+        }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        cancelSlide()
+        super.orderOut(sender)
+        syncHitPanels()
+    }
+    override func close() {
+        cancelSlide()
+        closeHitPanels()
+        super.close()
+    }
 }
 
 private final class ScopeWindow: NSWindow {
@@ -95,29 +275,35 @@ final class StashScope {
 }
 
 func dominantAppIconColor(_ icon: NSImage?) -> NSColor? {
-    guard let icon,
-          let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-          let context = NSGraphicsContext(bitmapImageRep: pixels) else { return nil }
+    guard let icon, let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    let side = 32
+    var bytes = [UInt8](repeating: 0, count: side * side * 4)
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let cgContext = CGContext(data: &bytes, width: side, height: side, bitsPerComponent: 8,
+                                    bytesPerRow: side * 4, space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
     NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = context
-    context.cgContext.clear(CGRect(x: 0, y: 0, width: 32, height: 32))
-    icon.draw(in: NSRect(x: 0, y: 0, width: 32, height: 32))
-    context.flushGraphics()
+    let nsContext = NSGraphicsContext(cgContext: cgContext, flipped: false)
+    NSGraphicsContext.current = nsContext
+    icon.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+    nsContext.flushGraphics()
     NSGraphicsContext.restoreGraphicsState()
+
     var buckets: [Int: (count: Int, red: CGFloat, green: CGFloat, blue: CGFloat)] = [:]
-    for y in 0..<32 {
-        for x in 0..<32 {
-            guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                  color.alphaComponent > 0.5, color.saturationComponent > 0.2,
-                  color.brightnessComponent > 0.15 else { continue }
-            let key = (Int(color.redComponent * 7) << 6) | (Int(color.greenComponent * 7) << 3) | Int(color.blueComponent * 7)
-            var bucket = buckets[key] ?? (0, 0, 0, 0)
-            bucket.count += 1; bucket.red += color.redComponent
-            bucket.green += color.greenComponent; bucket.blue += color.blueComponent
-            buckets[key] = bucket
-        }
+    for offset in stride(from: 0, to: bytes.count, by: 4) {
+        let a = CGFloat(bytes[offset + 3]) / 255.0
+        guard a > 0.5 else { continue }
+        let r = min(1, CGFloat(bytes[offset]) / (255.0 * a))
+        let g = min(1, CGFloat(bytes[offset + 1]) / (255.0 * a))
+        let b = min(1, CGFloat(bytes[offset + 2]) / (255.0 * a))
+        let maxC = max(r, max(g, b))
+        guard maxC > 0.15 else { continue }
+        let minC = min(r, min(g, b))
+        let saturation = (maxC - minC) / maxC
+        guard saturation > 0.2 else { continue }
+        let key = (Int(r * 7) << 6) | (Int(g * 7) << 3) | Int(b * 7)
+        var bucket = buckets[key] ?? (0, 0, 0, 0)
+        bucket.count += 1; bucket.red += r; bucket.green += g; bucket.blue += b
+        buckets[key] = bucket
     }
     guard let best = buckets.sorted(by: { $0.value.count == $1.value.count ? $0.key < $1.key : $0.value.count > $1.value.count }).first?.value else { return nil }
     let count = CGFloat(best.count)
@@ -132,10 +318,10 @@ private final class IndicatorLayer: NSView {
 
 final class IndicatorButton: NSButton {
     override var isFlipped: Bool { false }
-    var icon: NSImage?
-    var showIcon = true
-    var iconSize: CGFloat = 32
-    var iconOffset: CGFloat = 0
+    var icon: NSImage? { didSet { (window as? TabPanel)?.syncHitPanels() } }
+    var showIcon = true { didSet { (window as? TabPanel)?.syncHitPanels() } }
+    var iconSize: CGFloat = 32 { didSet { (window as? TabPanel)?.syncHitPanels() } }
+    var iconOffset: CGFloat = 0 { didSet { (window as? TabPanel)?.syncHitPanels() } }
     var usesGlass = false
     var cornerRadius: CGFloat = 8
     var moveModifiers: NSEvent.ModifierFlags = .shift
@@ -147,9 +333,12 @@ final class IndicatorButton: NSButton {
     private var originalCenter = CGPoint.zero
     private(set) var isDragging = false
     var count = 1
-    var edge: Edge = .left
-    var thickness: CGFloat = 24
+    var edge: Edge = .left { didSet { (window as? TabPanel)?.syncHitPanels() } }
+    var thickness: CGFloat = 24 { didSet { (window as? TabPanel)?.syncHitPanels() } }
     var tint = NSColor.systemTeal
+    override var toolTip: String? {
+        didSet { (window as? TabPanel)?.syncHitPanels() }
+    }
 
     private let surface = IndicatorLayer()
     private let artwork = IndicatorLayer()
@@ -179,6 +368,21 @@ final class IndicatorButton: NSButton {
         // Keep the hit area reachable at the physical edge, including its upper boundary.
         let depth = max(10, thickness)
         return CGRect(x: frame.minX, y: frame.maxY - depth, width: frame.width, height: depth + 1)
+    }
+
+    var barHitFrame: CGRect {
+        if thickness > 0 { return barFrame.intersection(bounds) }
+        if !showIcon || icon == nil { return bounds }
+        return .zero
+    }
+
+    var iconHitFrame: CGRect {
+        guard showIcon, icon != nil else { return .zero }
+        return iconTileFrame.intersection(bounds)
+    }
+
+    var interactiveRects: [CGRect] {
+        [barHitFrame, iconHitFrame].filter { !$0.isEmpty }
     }
 
     var activationRects: [CGRect] {
@@ -224,9 +428,10 @@ final class IndicatorButton: NSButton {
 
     private func containsClick(at point: CGPoint) -> Bool {
         guard bounds.contains(point) else { return false }
-        if showIcon, icon != nil, iconTileFrame.contains(point) { return true }
+        if !iconHitFrame.isEmpty, iconHitFrame.contains(point) { return true }
         let bar = barFrame
-        return thickness > 0 && bar.contains(point) && barPath(in: bar).contains(point)
+        if thickness > 0 && bar.contains(point) && barPath(in: bar).contains(point) { return true }
+        return thickness <= 0 && (!showIcon || icon == nil)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -257,9 +462,10 @@ final class IndicatorButton: NSButton {
             fallback.wantsLayer = true; fallback.layer?.cornerRadius = radius; fallback.layer?.masksToBounds = true
         }
         surface.needsDisplay = true; artwork.needsDisplay = true
+        (window as? TabPanel)?.syncHitPanels()
     }
 
-    override func draw(_ dirtyRect: NSRect) { artwork.needsDisplay = true }
+    override func draw(_ dirtyRect: NSRect) {}
 
     private func drawBar() {
         guard !usesGlass, thickness > 0 else { return }
@@ -279,9 +485,23 @@ final class IndicatorButton: NSButton {
         }
     }
 
+    private func screenLocation(for event: NSEvent) -> CGPoint {
+        if event.timestamp == 0, let eventWindow = event.window {
+            return eventWindow.convertPoint(toScreen: event.locationInWindow)
+        }
+        return NSEvent.mouseLocation
+    }
+
     override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) && !event.modifierFlags.contains(moveModifiers) { super.rightMouseDown(with: event); return }
-        mouseOrigin = window?.convertPoint(toScreen: event.locationInWindow)
+        handleMouseDown(with: event, from: self)
+    }
+
+    func handleMouseDown(with event: NSEvent, from sourceView: NSView? = nil) {
+        if event.modifierFlags.contains(.control) && !event.modifierFlags.contains(moveModifiers) {
+            if let menu { NSMenu.popUpContextMenu(menu, with: event, for: sourceView ?? self) }
+            return
+        }
+        mouseOrigin = screenLocation(for: event)
         originalCenter = window?.convertPoint(toScreen: convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)) ?? .zero
         isDragging = false
         moveGesture = event.modifierFlags.contains(moveModifiers)
@@ -296,22 +516,24 @@ final class IndicatorButton: NSButton {
 
     override func mouseDragged(with event: NSEvent) {
         guard let origin = mouseOrigin else { return }
-        let point = window?.convertPoint(toScreen: event.locationInWindow) ?? origin
+        let point = screenLocation(for: event)
         let delta = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
         if hypot(delta.x, delta.y) >= 4 { isDragging = true }
         if isDragging && moveGesture { onDragChanged?(CGPoint(x: originalCenter.x + delta.x, y: originalCenter.y + delta.y)) }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard mouseOrigin != nil else { return }
+        guard let origin = mouseOrigin else { return }
         let didDrag = isDragging
         isDragging = false
-        if didDrag && moveGesture, let origin = mouseOrigin {
-            let point = window?.convertPoint(toScreen: event.locationInWindow) ?? origin
-            onDragEnded?(CGPoint(x: originalCenter.x + point.x - origin.x, y: originalCenter.y + point.y - origin.y))
-        }
-        else if !moveGesture && !didDrag && containsClick(at: convert(event.locationInWindow, from: nil)) {
-            performClick(nil)
+        let screenPoint = screenLocation(for: event)
+        if didDrag && moveGesture {
+            onDragEnded?(CGPoint(x: originalCenter.x + screenPoint.x - origin.x, y: originalCenter.y + screenPoint.y - origin.y))
+        } else if !moveGesture && !didDrag, let window {
+            let localPoint = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+            if containsClick(at: localPoint) {
+                performClick(nil)
+            }
         }
         mouseOrigin = nil; isDragging = false; moveGesture = false
     }
